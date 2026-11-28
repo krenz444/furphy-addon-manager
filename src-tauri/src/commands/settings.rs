@@ -341,8 +341,9 @@ pub fn delete_migration_backups() -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn quit_app() -> Result<(), String> {
-    std::process::exit(0);
+pub fn quit_app(app: tauri::AppHandle) -> Result<(), String> {
+    crate::system::window::request_app_exit(&app);
+    Ok(())
 }
 
 #[tauri::command]

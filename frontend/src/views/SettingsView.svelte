@@ -585,7 +585,7 @@
       {/if}
 
       <p class="setting-desc bg-updates-note" data-testid="background-updates-note">
-        When enabled, Furphy checks for and installs addon updates automatically at all times, even while this window is open or World of Warcraft is running. Type <code class="inline-code">/reload</code> in-game to apply updated addons.
+        When enabled, Furphy checks for and installs addon updates automatically at all times, even while this window is open or World of Warcraft is running.
       </p>
 
       <div class="setting-row">
@@ -1426,15 +1426,6 @@
   .bg-updates-note {
     padding-left: 1.5rem;
     margin-top: -0.35rem;
-  }
-
-  .inline-code {
-    font-family: monospace;
-    font-size: 0.8rem;
-    color: var(--text);
-    background: var(--bg-2);
-    padding: 0.05rem 0.35rem;
-    border-radius: 3px;
   }
 
   .toggle-control {

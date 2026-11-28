@@ -6,43 +6,17 @@
   }
 
   interface Props {
-    reloadNeeded: boolean;
     toasts: ToastItem[];
-    onDismissReload?: () => void;
     onDismissToast?: (id: string) => void;
   }
 
   let {
-    reloadNeeded,
     toasts,
-    onDismissReload,
     onDismissToast,
   }: Props = $props();
 </script>
 
 <div class="toast-container" aria-live="polite" aria-atomic="false">
-  {#if reloadNeeded}
-    <div class="toast reload-toast" role="alert">
-      <div class="toast-content">
-        <span class="reload-icon">⚠️</span>
-        <div>
-          <div class="reload-title">WoW is Running</div>
-          <div class="reload-msg">Type <code>/reload</code> in your game chat to apply addon updates.</div>
-        </div>
-      </div>
-      {#if onDismissReload}
-        <button
-          type="button"
-          class="btn-toast-close"
-          onclick={onDismissReload}
-          aria-label="Dismiss reload notification"
-        >
-          ✕
-        </button>
-      {/if}
-    </div>
-  {/if}
-
   {#each toasts as t (t.id)}
     <div class="toast toast-{t.type}" role="status">
       <div class="toast-content">
@@ -93,43 +67,11 @@
     transition: transform var(--fast), opacity var(--fast);
   }
 
-  .reload-toast {
-    background: var(--bg-2);
-    border-color: var(--warning);
-    border-left: 4px solid var(--warning);
-  }
-
   .toast-content {
     display: flex;
     align-items: center;
     gap: 0.75rem;
     min-width: 0;
-  }
-
-  .reload-icon {
-    font-size: 1.1rem;
-    flex-shrink: 0;
-  }
-
-  .reload-title {
-    font-weight: 700;
-    color: var(--warning);
-    font-size: 0.85rem;
-  }
-
-  .reload-msg {
-    color: var(--text);
-    font-size: 0.8rem;
-    margin-top: 2px;
-  }
-
-  .reload-msg code {
-    background: var(--bg-0);
-    padding: 1px 5px;
-    border-radius: 3px;
-    font-family: monospace;
-    font-weight: 600;
-    color: var(--accent);
   }
 
   .toast-dot {

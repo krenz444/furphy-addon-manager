@@ -97,7 +97,6 @@
   let jobIndex = $state<number>(0);
   let jobTotal = $state<number>(0);
   let jobLogs = $state<string[]>([]);
-  let reloadNeeded = $state<boolean>(false);
   let toasts = $state<ToastItem[]>([]);
 
   // Overlays & Dialogs State
@@ -242,9 +241,6 @@
 
     // Background / tray / scheduler job completed without an awaiting frontend caller.
     await refreshFlavourData(activeFlavour);
-    if (isGameActive && job.reload_needed) {
-      reloadNeeded = true;
-    }
 
     const flvLabel = formatFlavourLabel(job.flavour, flavours);
     const prefix = job.flavour && job.flavour !== activeFlavour && flvLabel ? `${flvLabel}: ` : '';
@@ -767,9 +763,6 @@
           panelJob = null;
           panelRetryAction = null;
         }
-      }
-      if (isGameActive && finishedJob.reload_needed) {
-        reloadNeeded = true;
       }
       return finishedJob;
     } catch (err: unknown) {
@@ -1942,9 +1935,7 @@
   />
 
   <Toasts
-    {reloadNeeded}
     {toasts}
-    onDismissReload={() => (reloadNeeded = false)}
     onDismissToast={(id) => (toasts = toasts.filter(t => t.id !== id))}
   />
 </div>

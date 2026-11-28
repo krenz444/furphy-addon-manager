@@ -1,5 +1,11 @@
 # Furphy Addon Manager - changelog
 
+## 2.2.3: lazy tray window (zero idle WebView2 RAM) and quieter background notifications
+
+- **Tray mode now uses near-zero background RAM.** Furphy no longer spawns or keeps a hidden WebView2 window alive while running in the system tray (`--tray` or after closing the window). Closing the window saves its bounds and fully destroys WebView2 (releasing all `msedgewebview2.exe` processes), while clicking the tray icon, choosing Open, or launching Furphy again lazily recreates the window with the active theme background color and validated monitor bounds.
+- **Safer window restoration & faster reopen.** Minimized or disconnected-monitor coordinates are no longer saved or applied off-screen, single-flight creation prevents duplicate-window races on double-clicks, tray left-click activation cooldown is reduced from 5 seconds to 1 second, and quitting from Settings or the tray exits cleanly without leaving a ghost tray icon.
+- **Removed the in-app `/reload` toast.** Addon updates while World of Warcraft is running no longer pop up a `/reload` reminder toast or mention `/reload` in the Settings helper note, keeping automatic update notices concise (`Updated N addon(s) automatically.`).
+
 ## 2.2.2: always-on background updates, 30-minute cadence, and safe live-game swaps
 
 - **Automatic background updates now run at all times.** Removed the open-window and post-activity deferrals that prevented automatic addon updates from firing while the window stayed open or minimized. Background updates now run on schedule while the window is open and while World of Warcraft is running, waiting only when another job is already active. App self-update restarts still wait until the window is closed.

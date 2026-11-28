@@ -46,7 +46,7 @@ test.describe('Always-on background updates and game-running behavior', () => {
     await expect(helperNote).toContainText('automatically at all times');
     await expect(helperNote).toContainText('while this window is open');
     await expect(helperNote).toContainText('World of Warcraft is running');
-    await expect(helperNote).toContainText('/reload');
+    await expect(helperNote).not.toContainText('/reload');
 
     await intervalSelect.selectOption('15');
     await expect(intervalSelect).toHaveValue('15');
@@ -124,7 +124,7 @@ test.describe('Always-on background updates and game-running behavior', () => {
     await expect(page.locator('[data-testid="btn-wtf-restore"]').first()).toBeDisabled();
   });
 
-  test('shows concise auto-update toast and /reload reminder when a background update-all-flavours updates addons, and stays quiet when 0 updated', async ({ page }) => {
+  test('shows concise auto-update toast without any /reload toast when a background update-all-flavours updates addons, and stays quiet when 0 updated', async ({ page }) => {
     await page.goto('/?mock=1');
     await expect(page.locator('.app-layout')).toBeVisible();
     await expect(page.locator('.addon-row').first()).toBeVisible();
@@ -141,7 +141,7 @@ test.describe('Always-on background updates and game-running behavior', () => {
     await expect(page.locator('section.job-status-bar')).toHaveClass(/is-done/, { timeout: 5000 });
     await expect(page.locator('.toast')).toHaveCount(0);
 
-    // 2 updated while WoW is running -> concise summary toast + /reload toast
+    // 2 updated while WoW is running -> concise summary toast only, no /reload toast
     await page.evaluate(() => {
       const hook = (window as unknown as MockHook).__furphyMock;
       hook.setGameActive(true);
@@ -154,7 +154,8 @@ test.describe('Always-on background updates and game-running behavior', () => {
     await expect(page.locator('.toast.toast-info')).toContainText('Updated 2 addons automatically.', {
       timeout: 5000,
     });
-    await expect(page.locator('.reload-toast')).toBeVisible();
-    await expect(page.locator('.reload-toast')).toContainText('/reload');
+    await expect(page.locator('.toast')).toHaveCount(1);
+    await expect(page.locator('.reload-toast')).toHaveCount(0);
+    await expect(page.locator('.toast-container')).not.toContainText('/reload');
   });
 });

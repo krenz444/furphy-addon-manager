@@ -426,14 +426,13 @@ pub fn setup_tray<R: tauri::Runtime>(
                 if !crate::system::window::check_activation_cooldown() {
                     return;
                 }
-                let app = tray.app_handle();
-                crate::system::window::show_and_focus_main_window(app);
+                crate::system::window::request_open_main_window(tray.app_handle().clone());
             }
         })
         .on_menu_event(move |app, event| {
             match event.id().as_ref() {
                 "open" => {
-                    crate::system::window::show_and_focus_main_window(app);
+                    crate::system::window::request_open_main_window(app.clone());
                 }
                 "check" => {
                     sched_clone.trigger_cycle(true);
@@ -468,7 +467,7 @@ pub fn setup_tray<R: tauri::Runtime>(
                     crate::logging::append_app_log("INFO", "Tray menu: Uninstall clicked");
                 }
                 "quit" => {
-                    app.exit(0);
+                    crate::system::window::request_app_exit(app);
                 }
                 _ => {}
             }

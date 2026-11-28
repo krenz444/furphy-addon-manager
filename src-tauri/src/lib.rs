@@ -229,23 +229,8 @@ pub fn run() {
 
     use tauri::{Emitter, Manager};
 
-    let run_result = tauri::Builder::default()
+    let build_result = tauri::Builder::default()
         .setup(|app| {
-            let window = app.get_webview_window("main")
-                .or_else(|| app.webview_windows().values().next().cloned());
-            if let Some(main_window) = window {
-                system::window::apply_saved_webview_window_bounds(&main_window);
-                // If started with --tray, hide the main window initially
-                if std::env::args().any(|a| a == "--tray") {
-                    let _ = main_window.hide();
-                } else {
-                    let _ = main_window.show();
-                    let _ = main_window.set_focus();
-                }
-            } else {
-                eprintln!("[WARN] No main webview window found in setup!");
-            }
-
             // Initialize Scheduler, Policy, Runner and Tray
             let policy = std::sync::Arc::new(net::policy::NetworkPolicy::default());
             let db_path = paths::get_db_path();
@@ -300,16 +285,24 @@ pub fn run() {
             app.manage(scheduler);
             app.manage(wago_session);
 
+            if !std::env::args().any(|a| a == "--tray") {
+                system::window::open_main_window_on_startup(app.handle());
+            }
+
             Ok(())
         })
         .on_window_event(|window, event| {
-            match event {
-                tauri::WindowEvent::CloseRequested { api, .. } => {
-                    api.prevent_close();
-                    system::window::save_current_window_bounds(window);
-                    let _ = window.hide();
+            if window.label() == "main" {
+                match event {
+                    tauri::WindowEvent::CloseRequested { .. } => {
+                        system::window::save_current_window_bounds(window);
+                        system::window::set_main_window_closing(true);
+                    }
+                    tauri::WindowEvent::Destroyed => {
+                        system::window::set_main_window_closing(false);
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -391,18 +384,29 @@ pub fn run() {
             commands::tukui::tukui_addons,
             commands::battlenet::detect_battlenet_installs,
         ])
-        .run(context);
+        .build(context);
 
-    if let Err(e) = run_result {
-        logging::append_app_log("ERROR", &format!("Tauri failed to run: {}", e));
-        let mut text = format!("Furphy could not start.\n\n{}", e);
-        if system::setup::webview2_runtime_version().is_none() {
-            text.push_str(
-                "\n\nThe Microsoft Edge WebView2 Runtime does not appear to be installed. Install it from https://go.microsoft.com/fwlink/p/?LinkId=2124703 and start Furphy again.",
-            );
+    match build_result {
+        Ok(app) => {
+            app.run(|_app_handle, event| {
+                if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                    if system::window::should_prevent_exit(code, system::window::is_app_exit_allowed()) {
+                        api.prevent_exit();
+                    }
+                }
+            });
         }
-        text.push_str(&format!("\n\nDetails are in the log file:\n{}", logging::get_app_log_path().display()));
-        system::setup::show_message("Furphy Addon Manager", &text, system::setup::SetupMessageKind::Error);
-        std::process::exit(3);
+        Err(e) => {
+            logging::append_app_log("ERROR", &format!("Tauri failed to run: {}", e));
+            let mut text = format!("Furphy could not start.\n\n{}", e);
+            if system::setup::webview2_runtime_version().is_none() {
+                text.push_str(
+                    "\n\nThe Microsoft Edge WebView2 Runtime does not appear to be installed. Install it from https://go.microsoft.com/fwlink/p/?LinkId=2124703 and start Furphy again.",
+                );
+            }
+            text.push_str(&format!("\n\nDetails are in the log file:\n{}", logging::get_app_log_path().display()));
+            system::setup::show_message("Furphy Addon Manager", &text, system::setup::SetupMessageKind::Error);
+            std::process::exit(3);
+        }
     }
 }

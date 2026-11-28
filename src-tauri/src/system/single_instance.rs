@@ -71,10 +71,7 @@ pub fn start_single_instance_listener<R: tauri::Runtime>(app_handle: tauri::AppH
                     .await;
                     if let Ok(Ok(_)) = read_res {
                         if line.trim() == "show" {
-                            let handle_for_main = handle.clone();
-                            let _ = handle.run_on_main_thread(move || {
-                                crate::system::window::show_and_focus_main_window(&handle_for_main);
-                            });
+                            crate::system::window::request_open_main_window(handle);
                         }
                     }
                 });
