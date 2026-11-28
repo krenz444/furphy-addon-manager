@@ -10,28 +10,25 @@ use crate::db::open_connection;
 use crate::db::repo::get_settings_map;
 use crate::jobs::runner::JobRunner;
 use crate::paths::get_db_path;
-use crate::system::game::is_wow_running;
 use crate::system::notify::show_cycle_notification;
-use crate::system::power::apply_game_mode_power;
+use crate::system::power::apply_background_power_policy;
 use crate::system::tray_status::{
-    compute_core, make_tooltip, TrayStateSnapshot, ICON_BUSY, ICON_FAILED, ICON_NORMAL,
-    ICON_UPDATED, STATUS_CHECKING, STATUS_DONE_CLEAN, STATUS_DONE_FAILED, STATUS_DONE_UPDATED,
-    STATUS_IDLE, STATUS_UNREACHABLE, STATUS_WAITING_BUSY,
+    compute_core, is_cycle_running, make_tooltip, TrayStateSnapshot, ICON_BUSY, ICON_FAILED,
+    ICON_NORMAL, ICON_UPDATED, STATUS_CHECKING, STATUS_DONE_CLEAN, STATUS_DONE_FAILED,
+    STATUS_DONE_UPDATED, STATUS_IDLE, STATUS_UNREACHABLE, STATUS_WAITING_BUSY,
 };
 
-pub const DEFAULT_INTERVAL_MINUTES: i64 = 120;
-pub const MIN_INTERVAL_MINUTES: i64 = 30;
+pub const DEFAULT_INTERVAL_MINUTES: i64 = 30;
+pub const MIN_INTERVAL_MINUTES: i64 = 15;
 pub const MAX_INTERVAL_MINUTES: i64 = 1440;
 pub const RETRY_MINUTES_ON_BUSY: i64 = 5;
 pub const FIRST_CYCLE_DELAY_SECS: i64 = 90;
-pub const STARTUP_WINDOW_OPEN_FLOOR_SECS: i64 = 300;
 pub const POST_WAKE_GRACE_SECS: i64 = 180;
-pub const INTERACTIVE_COOLDOWN_SECS: i64 = 60;
 
 static LIVE_SCHEDULER: StdMutex<Option<Weak<Scheduler>>> = StdMutex::new(None);
 
 /// Registers the process-wide `Scheduler` so Tauri commands like
-/// `set_background_updates` update live in-memory state and tray UI.
+/// `set_background_updates` and `update_settings` update live in-memory state and tray UI.
 pub fn register_live_scheduler(scheduler: &Arc<Scheduler>) {
     if let Ok(mut guard) = LIVE_SCHEDULER.lock() {
         *guard = Some(Arc::downgrade(scheduler));
@@ -47,23 +44,64 @@ pub fn sync_live_scheduler_snapshot(new_state: &TrayStateSnapshot) {
         .and_then(|guard| guard.as_ref().and_then(|w| w.upgrade()));
 
     if let Some(sched) = sched_opt {
-        if tokio::runtime::Handle::try_current().is_ok() {
-            if let Ok(mut guard) = sched.snapshot.try_lock() {
-                *guard = new_state.clone();
-            } else {
-                let snap_arc = sched.snapshot.clone();
-                let st = new_state.clone();
-                tokio::spawn(async move {
-                    let mut guard = snap_arc.lock().await;
-                    *guard = st;
-                });
-            }
-        } else {
-            let mut guard = sched.snapshot.blocking_lock();
-            *guard = new_state.clone();
-        }
-        sched.sync_tray_display(new_state);
+        sched.apply_snapshot_and_display(new_state);
     }
+}
+
+fn build_rescheduled_snapshot(
+    conn: &Connection,
+    mut state: TrayStateSnapshot,
+    now: DateTime<Utc>,
+) -> TrayStateSnapshot {
+    let enabled = Scheduler::are_background_updates_enabled(conn);
+    state.status = STATUS_IDLE.to_string();
+    state.icon_variant = ICON_NORMAL.to_string();
+    if enabled {
+        let interval = Scheduler::get_effective_interval_minutes(conn);
+        let last_run = effective_last_run_at(conn, &state);
+        // Ignore the stale persisted deadline so tightening or relaxing the interval takes effect immediately.
+        let next_run = compute_initial_next_run_at(now, last_run, None, interval, false);
+        state.next_run_at = Some(next_run);
+        state.core_text = compute_core(
+            STATUS_IDLE,
+            None,
+            None,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            None,
+            Some(next_run),
+            None,
+            None,
+            None,
+        );
+    } else {
+        state.next_run_at = None;
+        state.core_text = "Background updates off".to_string();
+    }
+    state.tooltip = make_tooltip(&state.core_text);
+    state
+}
+
+/// Recomputes and persists the background schedule from current settings and pushes it
+/// to the registered live `Scheduler` (if any). Safe to call from sync Tauri commands.
+pub fn sync_live_scheduler_from_settings(conn: &Connection) -> TrayStateSnapshot {
+    let sched_opt = LIVE_SCHEDULER
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().and_then(|w| w.upgrade()));
+
+    if let Some(sched) = sched_opt {
+        return sched.refresh_schedule_from_settings(conn);
+    }
+
+    let base = Scheduler::load_persisted_tray_state(conn).unwrap_or_default();
+    let updated = build_rescheduled_snapshot(conn, base, Utc::now());
+    let _ = Scheduler::persist_tray_state(conn, &updated);
+    updated
 }
 
 struct CycleLockGuard {
@@ -102,16 +140,11 @@ pub fn compute_initial_next_run_at(
     last_run_at: Option<DateTime<Utc>>,
     persisted_next_run_at: Option<DateTime<Utc>>,
     interval_minutes: i64,
-    window_open_on_launch: bool,
+    _window_open_on_launch: bool,
 ) -> DateTime<Utc> {
     let clamped_minutes = interval_minutes.clamp(MIN_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES);
     let cadence = chrono::Duration::minutes(clamped_minutes);
-    let min_floor_secs = if window_open_on_launch {
-        STARTUP_WINDOW_OPEN_FLOOR_SECS
-    } else {
-        FIRST_CYCLE_DELAY_SECS
-    };
-    let min_floor = now + chrono::Duration::seconds(min_floor_secs);
+    let min_floor = now + chrono::Duration::seconds(FIRST_CYCLE_DELAY_SECS);
 
     if let Some(last) = last_run_at {
         let elapsed = now - last;
@@ -137,7 +170,8 @@ pub fn compute_initial_next_run_at(
 }
 
 /// Returns the most recent timestamp between `tray_state.last_run_at` and the
-/// latest completed `check`, `sync`, or `update-all-flavours` job in SQLite.
+/// latest completed `update-all-flavours` job in SQLite. Dry-run `check` and
+/// single-flavour `sync` jobs are excluded so they do not delay scheduled cycles.
 pub fn effective_last_run_at(
     conn: &Connection,
     snapshot: &TrayStateSnapshot,
@@ -146,7 +180,7 @@ pub fn effective_last_run_at(
         .query_row(
             "SELECT finished_at FROM jobs \
              WHERE state = 'completed' \
-               AND kind IN ('check', 'sync', 'update-all-flavours') \
+               AND kind = 'update-all-flavours' \
                AND finished_at IS NOT NULL \
              ORDER BY finished_at DESC LIMIT 1",
             [],
@@ -363,6 +397,54 @@ impl Scheduler {
         }
     }
 
+    fn apply_snapshot_and_display(&self, new_state: &TrayStateSnapshot) {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            if let Ok(mut guard) = self.snapshot.try_lock() {
+                *guard = new_state.clone();
+            } else {
+                let snap_arc = self.snapshot.clone();
+                let st = new_state.clone();
+                tokio::spawn(async move {
+                    let mut guard = snap_arc.lock().await;
+                    *guard = st;
+                });
+            }
+        } else {
+            let mut guard = self.snapshot.blocking_lock();
+            *guard = new_state.clone();
+        }
+        self.sync_tray_display(new_state);
+    }
+
+    /// Recomputes `next_run_at` and tray display immediately after `backgroundIntervalMinutes`
+    /// or `backgroundUpdates` changes. Leaves an active cycle untouched; its completion path
+    /// re-reads settings before scheduling the following cycle.
+    pub fn refresh_schedule_from_settings(&self, conn: &Connection) -> TrayStateSnapshot {
+        let mut current = if tokio::runtime::Handle::try_current().is_ok() {
+            self.snapshot
+                .try_lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| Self::load_persisted_tray_state(conn).unwrap_or_default())
+        } else {
+            self.snapshot.blocking_lock().clone()
+        };
+
+        if self.is_running_cycle.load(AtomicOrdering::Acquire) || is_cycle_running(&current.status) {
+            return current;
+        }
+
+        if current.last_run_at.is_none() {
+            if let Some(persisted) = Self::load_persisted_tray_state(conn) {
+                current.last_run_at = persisted.last_run_at;
+            }
+        }
+
+        let updated = build_rescheduled_snapshot(conn, current, Utc::now());
+        let _ = Self::persist_tray_state(conn, &updated);
+        self.apply_snapshot_and_display(&updated);
+        updated
+    }
+
     pub fn is_window_open(&self) -> bool {
         match self.window_probe.as_deref() {
             Some(probe) => probe(),
@@ -386,7 +468,10 @@ impl Scheduler {
         let settings = get_settings_map(conn).unwrap_or_default();
         let raw = settings
             .get("backgroundIntervalMinutes")
-            .and_then(|v| v.as_i64())
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            })
             .unwrap_or(DEFAULT_INTERVAL_MINUTES);
 
         raw.clamp(MIN_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES)
@@ -452,91 +537,48 @@ impl Scheduler {
             return Err("Background updates disabled in settings".to_string());
         }
 
-        // Automatic background cycles defer cleanly while the GUI is open, another job
-        // is running/queued, or an interactive user job finished recently.
-        if !is_manual {
-            let window_open = self.is_window_open();
-            let runner_busy = self.runner.is_busy().await;
-            let interactive_recent = self
-                .runner
-                .last_interactive_finished_at()
-                .map(|finished| Utc::now() - finished < chrono::Duration::seconds(INTERACTIVE_COOLDOWN_SECS))
-                .unwrap_or(false);
-
-            if window_open || runner_busy || interactive_recent {
-                let reason = if runner_busy {
-                    "runner busy"
-                } else if window_open {
-                    "window open"
-                } else {
-                    "recent interactive job"
-                };
-                crate::logging::append_app_log(
-                    "INFO",
-                    &format!(
-                        "Deferring background update cycle ({}) for {} minutes",
-                        reason, RETRY_MINUTES_ON_BUSY
-                    ),
+        // Automatic background cycles run at all times (even with the window open or WoW running),
+        // deferring only when another job is actively executing or queued so work never stacks.
+        if !is_manual && self.runner.is_busy().await {
+            crate::logging::append_app_log(
+                "INFO",
+                &format!(
+                    "Deferring background update cycle (runner busy) for {} minutes",
+                    RETRY_MINUTES_ON_BUSY
+                ),
+            );
+            let defer_until = Utc::now() + chrono::Duration::minutes(RETRY_MINUTES_ON_BUSY);
+            let deferred_snapshot = {
+                let mut s = self.snapshot.lock().await;
+                s.next_run_at = Some(defer_until);
+                s.status = STATUS_WAITING_BUSY.to_string();
+                s.core_text = compute_core(
+                    STATUS_WAITING_BUSY,
+                    None,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    Some(defer_until),
+                    None,
+                    None,
+                    None,
                 );
-                let defer_until = Utc::now() + chrono::Duration::minutes(RETRY_MINUTES_ON_BUSY);
-                let deferred_snapshot = {
-                    let mut s = self.snapshot.lock().await;
-                    s.next_run_at = Some(defer_until);
-                    if runner_busy {
-                        s.status = STATUS_WAITING_BUSY.to_string();
-                        s.core_text = compute_core(
-                            STATUS_WAITING_BUSY,
-                            None,
-                            None,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            None,
-                            Some(defer_until),
-                            None,
-                            None,
-                            None,
-                        );
-                    } else if s.status == STATUS_IDLE
-                        || s.status == STATUS_WAITING_BUSY
-                        || s.status == STATUS_CHECKING
-                    {
-                        s.status = STATUS_IDLE.to_string();
-                        s.core_text = compute_core(
-                            STATUS_IDLE,
-                            None,
-                            None,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                            None,
-                            Some(defer_until),
-                            None,
-                            None,
-                            None,
-                        );
-                    }
-                    s.icon_variant = ICON_NORMAL.to_string();
-                    s.tooltip = make_tooltip(&s.core_text);
-                    let _ = Self::persist_tray_state(&conn, &s);
-                    s.clone()
-                };
-                self.sync_tray_display(&deferred_snapshot);
-                return Ok(deferred_snapshot);
-            }
+                s.icon_variant = ICON_NORMAL.to_string();
+                s.tooltip = make_tooltip(&s.core_text);
+                let _ = Self::persist_tray_state(&conn, &s);
+                s.clone()
+            };
+            self.sync_tray_display(&deferred_snapshot);
+            return Ok(deferred_snapshot);
         }
 
-        let interval = Self::get_effective_interval_minutes(&conn);
-        let game_running = is_wow_running();
-
-        // 1. Set CPU priority per ADR-309
-        let _ = apply_game_mode_power(game_running);
+        // 1. Keep background cycles on BelowNormal priority + EcoQoS (ADR-309).
+        let _ = apply_background_power_policy();
 
         // 2. Transition state to 'checking'
         let checking_snapshot = {
@@ -584,6 +626,9 @@ impl Scheduler {
                 .await
         };
 
+        // Re-read settings after the job completes so mid-cycle interval or toggle changes apply immediately.
+        let bg_enabled = Self::are_background_updates_enabled(&conn);
+        let interval = Self::get_effective_interval_minutes(&conn);
         let now = Utc::now();
         let done_stamp = chrono::Local::now().format("%H:%M").to_string();
 
@@ -768,17 +813,11 @@ impl Scheduler {
 
         self.sync_tray_display(&final_snapshot);
 
-        // Reset power throttling if game is no longer running
-        if !is_wow_running() {
-            let _ = apply_game_mode_power(false);
-        }
-
         Ok(final_snapshot)
     }
 
     /// Starts the background scheduling loop.
     pub fn start_background_loop(self: Arc<Self>) {
-        let window_open_on_launch = self.is_window_open();
         let (initial_delay, is_enabled) = {
             let db_path = get_db_path();
             if let Ok(conn) = open_connection(&db_path) {
@@ -792,19 +831,14 @@ impl Scheduler {
                         last_run,
                         snap_copy.next_run_at,
                         interval,
-                        window_open_on_launch,
+                        false,
                     );
                     (Some(next_run), true)
                 } else {
                     (None, false)
                 }
             } else {
-                let fallback_secs = if window_open_on_launch {
-                    STARTUP_WINDOW_OPEN_FLOOR_SECS
-                } else {
-                    FIRST_CYCLE_DELAY_SECS
-                };
-                (Some(Utc::now() + chrono::Duration::seconds(fallback_secs)), true)
+                (Some(Utc::now() + chrono::Duration::seconds(FIRST_CYCLE_DELAY_SECS)), true)
             }
         };
 
@@ -848,6 +882,7 @@ impl Scheduler {
         std::thread::Builder::new()
             .name("furphy-scheduler".into())
             .spawn(move || {
+                let _ = apply_background_power_policy();
                 let rt = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -1076,16 +1111,79 @@ mod tests {
         let remaining_secs = (next_recent - now).num_seconds();
         assert!(remaining_secs >= 5990 && remaining_secs <= 6005, "Expected ~6000s, got {}", remaining_secs);
 
-        // 2. Overdue run (3h ago) when window is open -> 300s startup floor
+        // 2. Overdue run (3h ago) uses 90s floor regardless of whether the window is open
         let overdue = now - chrono::Duration::hours(3);
         let next_open = compute_initial_next_run_at(now, Some(overdue), None, 120, true);
         let open_secs = (next_open - now).num_seconds();
-        assert!(open_secs >= 295 && open_secs <= 305, "Expected ~300s, got {}", open_secs);
+        assert!(open_secs >= 85 && open_secs <= 95, "Expected ~90s, got {}", open_secs);
 
         // 3. Overdue run when launched headless (--tray) -> 90s floor
         let next_tray = compute_initial_next_run_at(now, Some(overdue), None, 120, false);
         let tray_secs = (next_tray - now).num_seconds();
         assert!(tray_secs >= 85 && tray_secs <= 95, "Expected ~90s, got {}", tray_secs);
+    }
+
+    #[test]
+    fn test_interval_defaults_and_clamping() {
+        assert_eq!(MIN_INTERVAL_MINUTES, 15);
+        assert_eq!(DEFAULT_INTERVAL_MINUTES, 30);
+        assert_eq!(MAX_INTERVAL_MINUTES, 1440);
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::db::migrate::run_migrations(&mut conn).unwrap();
+        assert_eq!(Scheduler::get_effective_interval_minutes(&conn), 30);
+
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('backgroundIntervalMinutes', '5')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(Scheduler::get_effective_interval_minutes(&conn), 15);
+
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('backgroundIntervalMinutes', '20')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(Scheduler::get_effective_interval_minutes(&conn), 20);
+
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('backgroundIntervalMinutes', '9999')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(Scheduler::get_effective_interval_minutes(&conn), 1440);
+    }
+
+    #[test]
+    fn test_effective_last_run_at_ignores_check_and_sync() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::db::migrate::run_migrations(&mut conn).unwrap();
+        let now = Utc::now();
+        let recent_check = (now - chrono::Duration::minutes(2)).to_rfc3339();
+        let recent_sync = (now - chrono::Duration::minutes(3)).to_rfc3339();
+        let older_cycle = (now - chrono::Duration::minutes(40)).to_rfc3339();
+
+        conn.execute(
+            "INSERT INTO jobs (id, kind, state, started_at, finished_at) VALUES ('c1', 'check', 'completed', ?1, ?1)",
+            rusqlite::params![recent_check],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO jobs (id, kind, state, started_at, finished_at) VALUES ('s1', 'sync', 'completed', ?1, ?1)",
+            rusqlite::params![recent_sync],
+        )
+        .unwrap();
+        assert!(effective_last_run_at(&conn, &TrayStateSnapshot::default()).is_none());
+
+        conn.execute(
+            "INSERT INTO jobs (id, kind, state, started_at, finished_at) VALUES ('u1', 'update-all-flavours', 'completed', ?1, ?1)",
+            rusqlite::params![older_cycle],
+        )
+        .unwrap();
+        let got = effective_last_run_at(&conn, &TrayStateSnapshot::default()).unwrap();
+        let expected = DateTime::parse_from_rfc3339(&older_cycle).unwrap().with_timezone(&Utc);
+        assert_eq!(got, expected);
     }
 
     #[test]
@@ -1109,11 +1207,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_run_cycle_auto_defers_when_window_open() {
+    async fn test_run_cycle_auto_runs_when_window_open() {
         let _env_lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let temp = tempfile::tempdir().unwrap();
+        let fake_wow = temp.path().join("World of Warcraft (Unit Test)");
+        std::fs::create_dir_all(fake_wow.join("_retail_").join("Interface").join("AddOns")).unwrap();
+
         let old_appdata = std::env::var_os("LOCALAPPDATA");
+        let old_dev = std::env::var_os("FURPHY_DEV");
+        let old_wowroot = std::env::var_os("FURPHY_DEV_WOWROOT");
+        let old_mock_power = std::env::var_os("FURPHY_TEST_MOCK_POWER");
         std::env::set_var("LOCALAPPDATA", temp.path());
+        std::env::set_var("FURPHY_DEV", "1");
+        std::env::set_var("FURPHY_DEV_WOWROOT", &fake_wow);
+        std::env::set_var("FURPHY_TEST_MOCK_POWER", "1");
 
         let db_path = get_db_path();
         if let Some(p) = db_path.parent() {
@@ -1129,14 +1236,28 @@ mod tests {
 
         let res = scheduler.run_cycle(false).await;
 
-        if let Some(v) = old_appdata {
-            std::env::set_var("LOCALAPPDATA", v);
-        } else {
-            std::env::remove_var("LOCALAPPDATA");
-        }
+        let restore = |k: &str, v: Option<std::ffi::OsString>| {
+            if let Some(val) = v {
+                std::env::set_var(k, val);
+            } else {
+                std::env::remove_var(k);
+            }
+        };
+        restore("LOCALAPPDATA", old_appdata);
+        restore("FURPHY_DEV", old_dev);
+        restore("FURPHY_DEV_WOWROOT", old_wowroot);
+        restore("FURPHY_TEST_MOCK_POWER", old_mock_power);
 
-        let snap = res.expect("Expected deferred Ok snapshot when window open");
-        assert_eq!(snap.status, STATUS_IDLE);
-        assert!(snap.next_run_at.unwrap() > Utc::now() + chrono::Duration::minutes(RETRY_MINUTES_ON_BUSY - 1));
+        let snap = res.expect("Automatic cycle must execute rather than defer when window is open");
+        assert_eq!(snap.status, STATUS_DONE_CLEAN);
+        assert!(snap.last_run_at.is_some());
+        let next_secs = (snap.next_run_at.expect("next_run_at scheduled") - Utc::now()).num_seconds();
+        assert!(
+            next_secs >= (DEFAULT_INTERVAL_MINUTES * 60 - 10)
+                && next_secs <= (DEFAULT_INTERVAL_MINUTES * 60 + 10),
+            "Expected ~{}s next run cadence, got {}s",
+            DEFAULT_INTERVAL_MINUTES * 60,
+            next_secs
+        );
     }
 }

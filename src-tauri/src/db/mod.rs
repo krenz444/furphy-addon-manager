@@ -141,7 +141,7 @@ mod tests {
             "hostWindow": { "x": 100, "y": 200, "w": 1200, "h": 800 },
             "hostTheme": { "name": "tokyo-rain", "colors": { "bg0": "#101018" } },
             "backgroundUpdates": true,
-            "backgroundIntervalMinutes": 20, // should clamp to 30
+            "backgroundIntervalMinutes": 5, // should clamp to 15
             "runAtStartup": false,
             "appUpdateAutoInstall": true,
             "schemaVersion": 2,
@@ -249,7 +249,7 @@ mod tests {
         let interval: String = conn
             .query_row("SELECT value FROM settings WHERE key = 'backgroundIntervalMinutes'", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(interval, "30", "backgroundIntervalMinutes should be clamped to 30");
+        assert_eq!(interval, "15", "backgroundIntervalMinutes should be clamped to 15");
 
         // Verify theme mapped to ui_prefs
         let theme: String = conn

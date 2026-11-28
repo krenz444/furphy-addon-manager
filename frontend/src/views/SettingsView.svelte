@@ -117,14 +117,29 @@
     }
   }
 
+  const STANDARD_INTERVAL_OPTIONS: Array<{ value: string; label: string }> = [
+    { value: '15', label: 'Every 15 minutes' },
+    { value: '30', label: 'Every 30 minutes (default)' },
+    { value: '60', label: 'Every hour' },
+    { value: '120', label: 'Every 2 hours' },
+    { value: '240', label: 'Every 4 hours' },
+    { value: '480', label: 'Every 8 hours' },
+    { value: '1440', label: 'Once a day' },
+  ];
+
   // Settings State
   let includeBeta = $state(false);
   let backgroundUpdates = $state(true);
-  let backgroundInterval = $state('120');
+  let backgroundInterval = $state('30');
   let startWithWindows = $state(false);
   let autoAppUpdate = $state(true);
   let showTestRealms = $state(false);
   let forceIpv4 = $state(false);
+
+  let hasCustomInterval = $derived(
+    backgroundInterval !== '' &&
+      !STANDARD_INTERVAL_OPTIONS.some((opt) => opt.value === backgroundInterval)
+  );
 
   // Search state (Z05)
   let searchQuery = $state('');
@@ -310,7 +325,12 @@
         else if (s.includeBeta !== undefined) includeBeta = Boolean(s.includeBeta);
 
         if (s.backgroundUpdates !== undefined) backgroundUpdates = Boolean(s.backgroundUpdates);
-        if (s.backgroundIntervalMinutes) backgroundInterval = String(s.backgroundIntervalMinutes);
+        if (s.backgroundIntervalMinutes !== undefined && s.backgroundIntervalMinutes !== null) {
+          const mins = Number(s.backgroundIntervalMinutes);
+          if (Number.isFinite(mins) && mins > 0) {
+            backgroundInterval = String(Math.round(mins));
+          }
+        }
         if (s.runAtStartup !== undefined) startWithWindows = Boolean(s.runAtStartup);
         else if (s.startWithWindows !== undefined) startWithWindows = Boolean(s.startWithWindows);
 
@@ -545,6 +565,7 @@
           <select
             id="interval-select"
             class="form-select"
+            data-testid="interval-select"
             bind:value={backgroundInterval}
             onchange={() => {
               const mins = parseInt(backgroundInterval, 10);
@@ -553,14 +574,19 @@
               }
             }}
           >
-            <option value="60">Every hour</option>
-            <option value="120">Every 2 hours (default)</option>
-            <option value="240">Every 4 hours</option>
-            <option value="480">Every 8 hours</option>
-            <option value="1440">Once a day</option>
+            {#each STANDARD_INTERVAL_OPTIONS as opt (opt.value)}
+              <option value={opt.value}>{opt.label}</option>
+            {/each}
+            {#if hasCustomInterval}
+              <option value={backgroundInterval}>Every {backgroundInterval} minutes (custom)</option>
+            {/if}
           </select>
         </div>
       {/if}
+
+      <p class="setting-desc bg-updates-note" data-testid="background-updates-note">
+        When enabled, Furphy checks for and installs addon updates automatically at all times, even while this window is open or World of Warcraft is running. Type <code class="inline-code">/reload</code> in-game to apply updated addons.
+      </p>
 
       <div class="setting-row">
         <label class="toggle-control">
@@ -1397,6 +1423,20 @@
     line-height: 1.4;
   }
 
+  .bg-updates-note {
+    padding-left: 1.5rem;
+    margin-top: -0.35rem;
+  }
+
+  .inline-code {
+    font-family: monospace;
+    font-size: 0.8rem;
+    color: var(--text);
+    background: var(--bg-2);
+    padding: 0.05rem 0.35rem;
+    border-radius: 3px;
+  }
+
   .toggle-control {
     display: flex;
     align-items: center;
@@ -1775,6 +1815,8 @@
 
   .form-input:focus-visible, .form-select:focus-visible {
     border-color: var(--focus-ring);
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
   }
 
   .btn-primary, .btn-secondary, .btn-danger, .btn-accent, .btn-sm {

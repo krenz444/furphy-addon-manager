@@ -137,7 +137,7 @@ pub async fn run_check_for_flavour_with_session_and_progress(
         source: Option<String>,
         project_id: Option<i64>,
         wago_slug: Option<String>,
-        _wago_id: Option<String>,
+        wago_id: Option<String>,
         repo: Option<String>,
         file_id: Option<String>,
         version: Option<String>,
@@ -167,7 +167,7 @@ pub async fn run_check_for_flavour_with_session_and_progress(
                 source: r.get(2)?,
                 project_id: r.get(3)?,
                 wago_slug: r.get(4)?,
-                _wago_id: r.get(5)?,
+                wago_id: r.get(5)?,
                 repo: r.get(6)?,
                 file_id: r.get(7)?,
                 version: r.get(8)?,
@@ -241,6 +241,7 @@ pub async fn run_check_for_flavour_with_session_and_progress(
         targets: Vec<String>,
         err_msg: Option<String>,
         released_at_to_store: Option<Option<String>>,
+        resolved_wago_slug: Option<String>,
         clear_github_rate_limit: bool,
         set_github_rate_limit: Option<String>,
     }
@@ -306,7 +307,7 @@ pub async fn run_check_for_flavour_with_session_and_progress(
                     "tukui".to_string()
                 } else if a.repo.is_some() {
                     "github".to_string()
-                } else if a.wago_slug.is_some() {
+                } else if a.wago_slug.is_some() || a.wago_id.is_some() {
                     "wago".to_string()
                 } else if a.project_id.is_some() {
                     "curseforge".to_string()
@@ -338,6 +339,7 @@ pub async fn run_check_for_flavour_with_session_and_progress(
             let mut targets: Vec<String> = Vec::new();
             let mut err_msg = None;
             let mut released_at_to_store: Option<Option<String>> = None;
+            let mut resolved_wago_slug: Option<String> = None;
             let mut clear_github_rate_limit = false;
             let mut set_github_rate_limit = None;
 
@@ -378,7 +380,39 @@ pub async fn run_check_for_flavour_with_session_and_progress(
                     }
                 }
                 "wago" => {
-                    if let Some(ref slug) = a_clone.wago_slug {
+                    let mut lookup_slug: Option<String> = a_clone
+                        .wago_slug
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+
+                    if lookup_slug.is_none() {
+                        if let Some(trimmed_id) = a_clone.wago_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            match crate::net::wago::resolve_wago_slug_by_id(
+                                &policy_clone,
+                                &wago_client_clone,
+                                &wago_session_clone,
+                                trimmed_id,
+                            )
+                            .await
+                            {
+                                Ok(Some(canonical_slug)) => {
+                                    resolved_wago_slug = Some(canonical_slug.clone());
+                                    lookup_slug = Some(canonical_slug);
+                                }
+                                Ok(None) => {
+                                    lookup_slug = Some(trimmed_id.to_string());
+                                }
+                                Err(e) => {
+                                    outcome_status = "Failed".to_string();
+                                    err_msg = Some(e);
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(ref slug) = lookup_slug {
                         let wago_field = mapping_clone.wago_field.as_deref().unwrap_or("retail");
                         // Multi-page search: prioritize strict flavour match across all pages first (ADR-323)
                         let mut all_releases = Vec::new();
@@ -518,6 +552,7 @@ pub async fn run_check_for_flavour_with_session_and_progress(
                 targets,
                 err_msg,
                 released_at_to_store,
+                resolved_wago_slug,
                 clear_github_rate_limit,
                 set_github_rate_limit,
             }
@@ -545,6 +580,12 @@ pub async fn run_check_for_flavour_with_session_and_progress(
 
         let a = &addons[fetched.idx];
 
+        if let Some(ref slug) = fetched.resolved_wago_slug {
+            let _ = conn.execute(
+                "UPDATE addons SET wago_slug = ?1 WHERE id = ?2 AND (wago_slug IS NULL OR wago_slug = '')",
+                params![slug, a.id],
+            );
+        }
         if let Some(ref rel) = fetched.released_at_to_store {
             crate::engine::released::store_released_at(conn, &a.id, rel.as_deref());
         }

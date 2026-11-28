@@ -244,7 +244,10 @@ pub fn import_from_v1(
                 // Clamps
                 if k == "backgroundIntervalMinutes" {
                     if let Some(mins) = v.as_i64() {
-                        let clamped = mins.clamp(30, 1440);
+                        let clamped = mins.clamp(
+                            crate::system::schedule::MIN_INTERVAL_MINUTES,
+                            crate::system::schedule::MAX_INTERVAL_MINUTES,
+                        );
                         v = json!(clamped);
                     }
                 } else if k == "releaseType" {

@@ -143,6 +143,113 @@ pub fn extract_inertia_version_from_html(html: &str) -> Option<String> {
         .and_then(|v| v.get("version").and_then(|ver| ver.as_str().map(|s| s.to_string())))
 }
 
+pub fn extract_slug_from_addon_url_path(path: &str) -> Option<String> {
+    let rest = path.split("/addons/").nth(1)?;
+    let seg = rest.split(['/', '?', '#']).next()?.trim();
+    if seg.is_empty() {
+        None
+    } else {
+        Some(seg.to_string())
+    }
+}
+
+pub fn extract_slug_from_inertia_payload(val: &Value) -> Option<String> {
+    if let Some(slug) = val
+        .pointer("/props/addon/slug")
+        .or_else(|| val.pointer("/addon/slug"))
+        .and_then(|v| v.as_str())
+    {
+        let trimmed = slug.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(url_str) = val.get("url").and_then(|v| v.as_str()) {
+        if let Some(slug) = extract_slug_from_addon_url_path(url_str) {
+            return Some(slug);
+        }
+    }
+    None
+}
+
+/// Resolves an opaque `X-Wago-ID` to its canonical Wago addon slug via redirect or Inertia payload.
+/// Returns `Ok(None)` when the page offers no distinct canonical slug so callers can try the ID directly.
+pub async fn resolve_wago_slug_by_id(
+    policy: &NetworkPolicy,
+    client: &Client,
+    session: &WagoSession,
+    wago_id: &str,
+) -> Result<Option<String>, String> {
+    let trimmed_id = wago_id.trim();
+    if trimmed_id.is_empty() {
+        return Ok(None);
+    }
+
+    let base_url = get_wago_base_url();
+    let url = format!("{}/addons/{}", base_url.trim_end_matches('/'), trimmed_id);
+    let host = reqwest::Url::parse(&url)
+        .map_err(|e| e.to_string())?
+        .host_str()
+        .unwrap_or("")
+        .to_string();
+
+    let _permit = policy.acquire_permit(&host).await?;
+
+    let resp = match client
+        .get(&url)
+        .header(USER_AGENT, WAGO_USER_AGENT)
+        .header(ACCEPT, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            policy.breaker.register_connectivity_failure(&host);
+            return Err(format!("Wago connection error: {}", e));
+        }
+    };
+
+    policy.breaker.register_http_response(&host);
+    if !resp.status().is_success() {
+        return Ok(None);
+    }
+
+    let final_path = resp.url().path().to_string();
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+
+    let payload = serde_json::from_str::<Value>(&text)
+        .ok()
+        .or_else(|| extract_data_page_json_from_html(&text));
+
+    if let Some(ref parsed) = payload {
+        if let Some(ver) = parsed.get("version").and_then(|v| v.as_str()) {
+            session.set_cached_version(ver.to_string());
+        }
+        if let Some(slug) = extract_slug_from_inertia_payload(parsed) {
+            if !slug.eq_ignore_ascii_case(trimmed_id) {
+                return Ok(Some(slug));
+            }
+            // Keep canonical slug if props.addon.slug matched explicitly.
+            if parsed
+                .pointer("/props/addon/slug")
+                .or_else(|| parsed.pointer("/addon/slug"))
+                .and_then(|v| v.as_str())
+                .is_some()
+            {
+                return Ok(Some(slug));
+            }
+        }
+    }
+
+    if let Some(path_slug) = extract_slug_from_addon_url_path(&final_path) {
+        if !path_slug.eq_ignore_ascii_case(trimmed_id) {
+            return Ok(Some(path_slug));
+        }
+    }
+
+    Ok(None)
+}
+
 pub async fn refresh_inertia_version(
     policy: &NetworkPolicy,
     client: &Client,
@@ -1137,5 +1244,40 @@ mod tests {
         assert_eq!(release.size, Some(4928372));
         assert_eq!(release.stability.as_deref(), Some("stable"));
         assert_eq!(release.supported_retail_patches.as_deref(), Some(&vec!["12.1.5".to_string()][..]));
+    }
+
+    #[test]
+    fn test_extract_wago_slug_from_url_and_payload() {
+        assert_eq!(
+            extract_slug_from_addon_url_path("/addons/plater-nameplates/versions?page=1"),
+            Some("plater-nameplates".to_string())
+        );
+        assert_eq!(
+            extract_slug_from_addon_url_path("/addons/details-damage-meter-standalone"),
+            Some("details-damage-meter-standalone".to_string())
+        );
+        assert_eq!(extract_slug_from_addon_url_path("/"), None);
+
+        let props_payload = serde_json::json!({
+            "version": "v1",
+            "url": "/addons/DTL001",
+            "props": {
+                "addon": { "id": "DTL001", "slug": "details-damage-meter-standalone" }
+            }
+        });
+        assert_eq!(
+            extract_slug_from_inertia_payload(&props_payload),
+            Some("details-damage-meter-standalone".to_string())
+        );
+
+        let url_only = serde_json::json!({
+            "version": "v1",
+            "url": "/addons/plater-nameplates?tab=versions",
+            "props": {}
+        });
+        assert_eq!(
+            extract_slug_from_inertia_payload(&url_only),
+            Some("plater-nameplates".to_string())
+        );
     }
 }

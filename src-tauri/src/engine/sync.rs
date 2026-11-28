@@ -227,7 +227,7 @@ pub async fn run_sync_for_flavour_with_options_and_hooks(
         source: Option<String>,
         project_id: Option<i64>,
         wago_slug: Option<String>,
-        _wago_id: Option<String>,
+        wago_id: Option<String>,
         repo: Option<String>,
         file_id: Option<String>,
         version: Option<String>,
@@ -256,7 +256,7 @@ pub async fn run_sync_for_flavour_with_options_and_hooks(
                 source: r.get(2)?,
                 project_id: r.get(3)?,
                 wago_slug: r.get(4)?,
-                _wago_id: r.get(5)?,
+                wago_id: r.get(5)?,
                 repo: r.get(6)?,
                 file_id: r.get(7)?,
                 version: r.get(8)?,
@@ -394,6 +394,7 @@ pub async fn run_sync_for_flavour_with_options_and_hooks(
     struct SyncFetchResult {
         idx: usize,
         previous_folders: Vec<String>,
+        resolved_wago_slug: Option<String>,
         outcome: PreparedOutcome,
     }
 
@@ -515,8 +516,10 @@ pub async fn run_sync_for_flavour_with_options_and_hooks(
         }
 
         // If the addon has source = 'zip' or no remote provider configured (e.g. locally adopted addon without upstream source):
+        let has_wago_ref = a.wago_slug.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+            || a.wago_id.as_deref().map(str::trim).is_some_and(|s| !s.is_empty());
         if a.source.as_deref() == Some("zip")
-            || (a.project_id.is_none() && a.wago_slug.is_none() && a.repo.is_none() && a.tukui_slug.is_none())
+            || (a.project_id.is_none() && !has_wago_ref && a.repo.is_none() && a.tukui_slug.is_none())
         {
             up_to_date_count += 1;
             let now_str = Utc::now().to_rfc3339();
@@ -566,7 +569,20 @@ pub async fn run_sync_for_flavour_with_options_and_hooks(
         join_set.spawn(async move {
             let _permit = sem_clone.acquire_owned().await.ok();
 
-            let src = a_clone.source.as_deref().unwrap_or("curseforge");
+            let src = match a_clone.source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(s) => s,
+                None => {
+                    if a_clone.tukui_slug.is_some() {
+                        "tukui"
+                    } else if a_clone.repo.is_some() {
+                        "github"
+                    } else if a_clone.wago_slug.is_some() || a_clone.wago_id.is_some() {
+                        "wago"
+                    } else {
+                        "curseforge"
+                    }
+                }
+            };
             let safe_id = a_clone.id.replace([':', '/', '\\', '*', '?', '"', '<', '>', '|'], "_");
             let slot_name = format!("{}_{}", safe_id, idx);
             let download_zip_path = staging_root_clone.join(format!("{}.zip", slot_name));
@@ -579,6 +595,7 @@ pub async fn run_sync_for_flavour_with_options_and_hooks(
             let mut chosen_file_name: Option<String> = None;
             let mut chosen_released: Option<String> = None;
             let mut targets: Vec<String> = Vec::new();
+            let mut resolved_wago_slug: Option<String> = None;
             let mut sync_error: Option<String> = None;
             let mut early_outcome: Option<PreparedOutcome> = None;
 
@@ -651,7 +668,38 @@ pub async fn run_sync_for_flavour_with_options_and_hooks(
                     }
                 }
                 "wago" => {
-                    if let Some(ref slug) = a_clone.wago_slug {
+                    let mut lookup_slug: Option<String> = a_clone
+                        .wago_slug
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+
+                    if lookup_slug.is_none() {
+                        if let Some(trimmed_id) = a_clone.wago_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            match crate::net::wago::resolve_wago_slug_by_id(
+                                &policy_clone,
+                                &wago_client_clone,
+                                &wago_session_clone,
+                                trimmed_id,
+                            )
+                            .await
+                            {
+                                Ok(Some(canonical_slug)) => {
+                                    resolved_wago_slug = Some(canonical_slug.clone());
+                                    lookup_slug = Some(canonical_slug);
+                                }
+                                Ok(None) => {
+                                    lookup_slug = Some(trimmed_id.to_string());
+                                }
+                                Err(e) => {
+                                    sync_error = Some(e);
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(ref slug) = lookup_slug {
                         let wago_field = mapping_clone.wago_field.as_deref().unwrap_or("retail");
                         let target_release: Option<WagoRelease> = if let Some(ref pin) = a_clone.pinned_file_id {
                             let mut found = None;
@@ -736,8 +784,8 @@ pub async fn run_sync_for_flavour_with_options_and_hooks(
                         } else if sync_error.is_none() {
                             sync_error = Some(format!("No compatible Wago release found for {}", mapping_clone.era_label));
                         }
-                    } else {
-                        sync_error = Some("Wago addon missing slug".to_string());
+                    } else if sync_error.is_none() {
+                        sync_error = Some("Wago addon missing slug or ID".to_string());
                     }
                 }
                 "github" => {
@@ -896,6 +944,7 @@ pub async fn run_sync_for_flavour_with_options_and_hooks(
             SyncFetchResult {
                 idx,
                 previous_folders,
+                resolved_wago_slug,
                 outcome,
             }
         });
@@ -915,6 +964,14 @@ pub async fn run_sync_for_flavour_with_options_and_hooks(
         let idx = fetched.idx;
         let a = &selected_addons[idx];
         let previous_folders = fetched.previous_folders;
+        let resolved_wago_slug = fetched.resolved_wago_slug;
+        if let Some(ref slug) = resolved_wago_slug {
+            let _ = conn.execute(
+                "UPDATE addons SET wago_slug = ?1 WHERE id = ?2 AND (wago_slug IS NULL OR wago_slug = '')",
+                params![slug, a.id],
+            );
+        }
+        let effective_wago_slug = a.wago_slug.as_deref().or(resolved_wago_slug.as_deref());
 
         let (
             chosen_file_id,
@@ -1106,8 +1163,8 @@ pub async fn run_sync_for_flavour_with_options_and_hooks(
                         params![
                             a.source,
                             a.project_id,
-                            a.wago_slug,
-                            a._wago_id,
+                            effective_wago_slug,
+                            a.wago_id,
                             a.repo,
                             target_addon_name,
                             a.tukui_slug,
@@ -1289,8 +1346,7 @@ pub async fn run_sync_for_flavour_with_options_and_hooks(
                 let fl = f.to_ascii_lowercase();
                 let name_lower = target_addon_name.to_ascii_lowercase();
                 fl == name_lower
-                    || a.wago_slug
-                        .as_ref()
+                    || effective_wago_slug
                         .map(|s| fl == s.to_ascii_lowercase())
                         .unwrap_or(false)
                     || a.tukui_slug
@@ -1334,8 +1390,7 @@ pub async fn run_sync_for_flavour_with_options_and_hooks(
                     })
                         || target_addon_name.eq_ignore_ascii_case(&dep)
                         || target_norm == dep_norm
-                        || a.wago_slug
-                            .as_ref()
+                        || effective_wago_slug
                             .map(|s| s.eq_ignore_ascii_case(&dep) || crate::engine::deps::normalize_dep_slug(s) == dep_norm)
                             .unwrap_or(false)
                         || a.tukui_slug

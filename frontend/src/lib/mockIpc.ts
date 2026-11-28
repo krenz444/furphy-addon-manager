@@ -248,6 +248,11 @@ interface MockCheckOutcome {
   error: string | null;
 }
 
+interface BackgroundJobMockOptions {
+  updated?: number;
+  reloadNeeded?: boolean;
+}
+
 interface FurphyMockHook {
   failNextCheck(message?: string): void;
   busyNextCheck(): void;
@@ -255,8 +260,17 @@ interface FurphyMockHook {
   setCheckedAt(iso: string | null, flavour?: string): void;
   setCheckDelay(ms: number): void;
   setJobDelay(ms: number): void;
+  setGameActive(active: boolean): void;
+  setSetting(key: string, value: unknown): void;
+  getSettings(): Record<string, unknown>;
+  readonly settingsUpdates: Array<{ key: string; value: unknown }>;
   queueBehindActive(kind?: string, flavour?: string | null, delayMs?: number): Promise<JobRecord>;
-  emitBackgroundJob(kind?: string, flavour?: string | null, delayMs?: number): Promise<JobRecord>;
+  emitBackgroundJob(
+    kind?: string,
+    flavour?: string | null,
+    delayMs?: number,
+    options?: BackgroundJobMockOptions,
+  ): Promise<JobRecord>;
   noUpdates(on: boolean): void;
   staleRunningJobOnce(kind: string): void;
   nextAddError?: string;
@@ -274,7 +288,9 @@ let mockNextCheck: 'ok' | 'fail' | 'busy' | 'partial' = 'ok';
 let mockNextCheckError = 'Provider unreachable';
 let mockNoUpdates = false;
 let mockStaleJobKind: string | null = null;
+let mockGameActive = false;
 let mockHookInstalled = false;
+const mockSettingsUpdates: Array<{ key: string; value: unknown }> = [];
 
 interface MockQueuedEntry {
   queue_id: string;
@@ -442,6 +458,7 @@ function startBackgroundMockJob(
   kind: string = 'update-all-flavours',
   flavour: string | null = null,
   delayMs: number = Math.max(mockJobDelayMs, 650),
+  options?: BackgroundJobMockOptions,
 ): Promise<JobRecord> {
   return enqueueMockJob(kind, flavour, null, async (jobId, startedAt) => {
     const running: JobRecord = {
@@ -480,6 +497,23 @@ function startBackgroundMockJob(
       );
     }
     const now = new Date().toISOString();
+    const reloadNeeded = Boolean(options?.reloadNeeded);
+    const updatedCount = options?.updated;
+    const resultsPayload =
+      typeof updatedCount === 'number'
+        ? [
+            {
+              flavour: flavour ?? 'retail',
+              started_at: startedAt,
+              finished_at: now,
+              updated: updatedCount,
+              up_to_date: 0,
+              failed: 0,
+              reload_needed: reloadNeeded,
+              results: [],
+            },
+          ]
+        : [{ flavour: flavour ?? 'retail', updated: [], failed: [] }];
     return {
       id: jobId,
       kind,
@@ -489,8 +523,8 @@ function startBackgroundMockJob(
       started_at: startedAt,
       finished_at: now,
       error: null,
-      results: JSON.stringify([{ flavour: flavour ?? 'retail', updated: [], failed: [] }]),
-      reload_needed: false,
+      results: JSON.stringify(resultsPayload),
+      reload_needed: reloadNeeded,
       log_path: 'mock/sync.log',
     };
   });
@@ -534,11 +568,23 @@ function installMockHook(): void {
     setJobDelay(ms) {
       mockJobDelayMs = ms;
     },
+    setGameActive(active) {
+      mockGameActive = Boolean(active);
+    },
+    setSetting(key, value) {
+      mockSettings[key] = value;
+    },
+    getSettings() {
+      return { ...mockSettings };
+    },
+    get settingsUpdates() {
+      return [...mockSettingsUpdates];
+    },
     queueBehindActive(kind = 'update-all-flavours', flavour = null, delayMs) {
       return startBackgroundMockJob(kind, flavour, delayMs ?? Math.max(mockJobDelayMs, 650));
     },
-    emitBackgroundJob(kind = 'update-all-flavours', flavour = null, delayMs) {
-      return startBackgroundMockJob(kind, flavour, delayMs ?? Math.max(mockJobDelayMs, 500));
+    emitBackgroundJob(kind = 'update-all-flavours', flavour = null, delayMs, options) {
+      return startBackgroundMockJob(kind, flavour, delayMs ?? Math.max(mockJobDelayMs, 500), options);
     },
     noUpdates(on) {
       mockNoUpdates = on;
@@ -690,7 +736,7 @@ let mockSettings: Record<string, unknown> = {
   hostTheme: 'tokyo-rain',
   density: 'comfortable',
   backgroundUpdates: true,
-  backgroundIntervalMinutes: 120,
+  backgroundIntervalMinutes: 30,
   runAtStartup: true,
   includeBeta: false,
   includeAlpha: false,
@@ -736,10 +782,10 @@ export function getMockState(flavour: string = 'retail'): AppState {
     active_progress: staleJob ? null : snapshot.active_progress,
     queued_jobs: snapshot.queued_jobs,
     untracked_count: 2,
-    is_game_active: false,
+    is_game_active: mockGameActive,
     app_info: {
       name: 'Furphy Addon Manager',
-      version: '2.0.25',
+      version: '2.2.2',
       is_dev: false,
       identifier: 'krenzcreative.furphy.addonmanager',
     },
@@ -759,7 +805,7 @@ export async function handleMockInvoke<T>(cmd: string, args: Record<string, unkn
     case 'get_app_info':
       return {
         name: 'Furphy Addon Manager',
-        version: '2.0.25',
+        version: '2.2.2',
         is_dev: false,
         identifier: 'krenzcreative.furphy.addonmanager',
       } as T;
@@ -792,10 +838,10 @@ export async function handleMockInvoke<T>(cmd: string, args: Record<string, unkn
         active_progress: staleJob ? null : snapshot.active_progress,
         queued_jobs: snapshot.queued_jobs,
         untracked_count: 2,
-        is_game_active: false,
+        is_game_active: mockGameActive,
         app_info: {
           name: 'Furphy Addon Manager',
-          version: '2.0.25',
+          version: '2.2.2',
           is_dev: false,
           identifier: 'krenzcreative.furphy.addonmanager',
         },
@@ -1063,6 +1109,7 @@ export async function handleMockInvoke<T>(cmd: string, args: Record<string, unkn
     case 'update_settings': {
       const key = args.key as string;
       mockSettings[key] = args.value;
+      mockSettingsUpdates.push({ key, value: args.value });
       return undefined as T;
     }
 
@@ -1178,7 +1225,7 @@ export async function handleMockInvoke<T>(cmd: string, args: Record<string, unkn
       return undefined as T;
 
     case 'is_game_active':
-      return false as T;
+      return mockGameActive as T;
 
     case 'wago_categories':
       return [
@@ -1296,12 +1343,12 @@ export async function handleMockInvoke<T>(cmd: string, args: Record<string, unkn
     case 'app_update_check':
       return {
         status: 'available',
-        current_version: '2.0.25',
-        update_version: '2.0.25',
+        current_version: '2.2.2',
+        update_version: '2.2.2',
         release_notes: '• Modernized Svelte 5 frontend with custom Tokyo Rain theme\n• Enhanced WTF SavedVariables snapshot protection\n• Direct CurseForge & Wago updates with rate-limit fallback',
         published_at: '2026-10-23T00:00:00Z',
         has_update: true,
-        download_url: 'https://github.com/krenz444/furphy-addon-manager/releases/download/v2.0.25/FurphyAddonManager-2.0.25-setup.exe',
+        download_url: 'https://github.com/krenz444/furphy-addon-manager/releases/download/v2.2.2/FurphyAddonManager-Setup-2.2.2.exe',
       } as T;
 
     case 'app_update_install':
@@ -1310,7 +1357,7 @@ export async function handleMockInvoke<T>(cmd: string, args: Record<string, unkn
     case 'app_update_status':
       return {
         status: 'idle',
-        current_version: '2.0.25',
+        current_version: '2.2.2',
         update_version: null,
         release_notes: null,
         published_at: null,

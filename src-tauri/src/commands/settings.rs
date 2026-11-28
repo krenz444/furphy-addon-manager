@@ -44,13 +44,32 @@ pub fn get_settings() -> Result<HashMap<String, Value>, String> {
 pub fn update_settings(key: String, value: Value) -> Result<(), String> {
     let db_path = get_db_path();
     let conn = open_connection(&db_path).map_err(|e| e.to_string())?;
-    let json_str = serde_json::to_string(&value).map_err(|e| e.to_string())?;
+    let stored_value = if key == "backgroundIntervalMinutes" {
+        if let Some(mins) = value
+            .as_i64()
+            .or_else(|| value.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        {
+            let clamped = mins.clamp(
+                crate::system::schedule::MIN_INTERVAL_MINUTES,
+                crate::system::schedule::MAX_INTERVAL_MINUTES,
+            );
+            Value::from(clamped)
+        } else {
+            value
+        }
+    } else {
+        value
+    };
+    let json_str = serde_json::to_string(&stored_value).map_err(|e| e.to_string())?;
     conn.execute(
         "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
         rusqlite::params![key, json_str],
     )
     .map_err(|e| e.to_string())?;
-    crate::net::ip_mode::apply_setting(&key, &value);
+    crate::net::ip_mode::apply_setting(&key, &stored_value);
+    if key == "backgroundIntervalMinutes" || key == "backgroundUpdates" {
+        crate::system::schedule::sync_live_scheduler_from_settings(&conn);
+    }
     crate::db::export_v1::trigger_dual_write_if_v1_exists(&conn);
     Ok(())
 }

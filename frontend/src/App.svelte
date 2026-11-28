@@ -268,6 +268,14 @@
     } else if (job.kind === 'check') {
       const summary = summarizeCheck(job);
       addToast('success', prefix + (summary ? checkSuccessMessage(summary) : 'Check complete.'));
+    } else if (job.kind === 'update-all-flavours') {
+      const updatedCount = countUpdatedInJob(job);
+      if (updatedCount > 0) {
+        addToast(
+          'info',
+          `Updated ${updatedCount} ${updatedCount === 1 ? 'addon' : 'addons'} automatically.`,
+        );
+      }
     }
   }
 
@@ -351,6 +359,37 @@
     setTimeout(() => {
       toasts = toasts.filter(t => t.id !== id);
     }, durationMs);
+  }
+
+  function countUpdatedInJob(job: JobRecord): number {
+    if (!job.results) return 0;
+    try {
+      const parsed: unknown = typeof job.results === 'string' ? JSON.parse(job.results) : job.results;
+      const countReport = (entry: unknown): number => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return 0;
+        const rec = entry as Record<string, unknown>;
+        if (typeof rec.updated === 'number' && Number.isFinite(rec.updated) && rec.updated > 0) {
+          return Math.floor(rec.updated);
+        }
+        if (Array.isArray(rec.updated)) {
+          return rec.updated.length;
+        }
+        if (Array.isArray(rec.results)) {
+          return rec.results.filter((r) => {
+            if (!r || typeof r !== 'object') return false;
+            const status = (r as Record<string, unknown>).status;
+            return status === 'Updated' || status === 'updated' || status === 'Installed' || status === 'installed';
+          }).length;
+        }
+        return 0;
+      };
+      if (Array.isArray(parsed)) {
+        return parsed.reduce((sum, item) => sum + countReport(item), 0);
+      }
+      return countReport(parsed);
+    } catch {
+      return 0;
+    }
   }
 
   function inspectFinishedJob(job: JobRecord): { failedCount: number; failedNames: string[]; errorMessage: string | null } {

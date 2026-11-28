@@ -1,5 +1,13 @@
 # Furphy Addon Manager - changelog
 
+## 2.2.2: always-on background updates, 30-minute cadence, and safe live-game swaps
+
+- **Automatic background updates now run at all times.** Removed the open-window and post-activity deferrals that prevented automatic addon updates from firing while the window stayed open or minimized. Background updates now run on schedule while the window is open and while World of Warcraft is running, waiting only when another job is already active. App self-update restarts still wait until the window is closed.
+- **30-minute default cadence with live rescheduling.** Lowered the default background update interval from 2 hours to 30 minutes and added 15-minute and 30-minute choices in Settings. Changing the interval or toggling background updates recalculates the next run time immediately, and dry-run checks or single-flavour syncs no longer reset the multi-flavour schedule timer.
+- **Safe addon updates while World of Warcraft is running.** When Windows holds a read lock on an unchanged asset file (such as a `.ttf` font or texture) inside an addon folder, Furphy backs up the folder and updates changed and new files in place while skipping byte-identical locked files. Any locked changed file rolls back cleanly and keeps recovery journals on disk until rollback completes. Background work stays at BelowNormal priority with Windows EcoQoS.
+- **Live window refresh and untracked removals while playing.** When a background update finishes while the window is open, the active addon list refreshes, shows a short update count notice when addons changed, and prompts to `/reload` in game if World of Warcraft is running. Removing an untracked addon folder now works while World of Warcraft is running; WTF SavedVariables restores remain blocked until the game closes.
+- **Adopted Wago addons now check and update automatically.** Addons adopted with a Wago ID (`X-Wago-ID`) now resolve and cache their Wago slug automatically so background and manual checks find updates for them under the existing flavour and holdback rules.
+
 ## 2.2.1: queued jobs, live task status bar, and quieter background updates
 
 - **Colliding actions queue instead of failing with "Another job is currently running".** Starting a check, update, install, adopt, remove, rollback, copy, or dependency job while another task is running now waits in order behind it instead of returning a busy error. Clicking the active check or install waits in line and shows a queued notice with the active task's name.

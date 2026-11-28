@@ -61,7 +61,7 @@ pub fn export_to_v1(conn: &Connection, target_dir: &Path) -> Result<(), ExportEr
     settings_map.insert("hostTheme".to_string(), host_theme_val);
 
     settings_map.entry("backgroundUpdates").or_insert(json!(false));
-    settings_map.entry("backgroundIntervalMinutes").or_insert(json!(120));
+    settings_map.entry("backgroundIntervalMinutes").or_insert(json!(crate::system::schedule::DEFAULT_INTERVAL_MINUTES));
     settings_map.entry("runAtStartup").or_insert(json!(false));
     settings_map.entry("appUpdateAutoInstall").or_insert(json!(true));
     settings_map.entry("schemaVersion").or_insert(json!(2));

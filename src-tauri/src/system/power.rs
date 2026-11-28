@@ -65,10 +65,16 @@ pub fn set_low_priority_and_eco_qos(enable: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Applies game mode power policy: BelowNormal + EcoQoS while game runs or in background,
-/// Normal otherwise.
-pub fn apply_game_mode_power(game_running: bool) -> Result<(), String> {
-    set_low_priority_and_eco_qos(game_running)
+/// Applies background/resident power policy: keeps BelowNormal priority and EcoQoS enabled
+/// so Furphy stays on efficiency cores and does not disrupt gameplay (ADR-309).
+pub fn apply_background_power_policy() -> Result<(), String> {
+    set_low_priority_and_eco_qos(true)
+}
+
+/// Applies game-mode power policy. Keeps BelowNormal + EcoQoS enabled rather than promoting
+/// background or resident work back to Normal priority.
+pub fn apply_game_mode_power(_game_running: bool) -> Result<(), String> {
+    apply_background_power_policy()
 }
 
 #[cfg(test)]
@@ -85,6 +91,7 @@ mod tests {
     #[test]
     fn test_game_mode_power_mock() {
         std::env::set_var("FURPHY_TEST_MOCK_POWER", "1");
+        assert!(apply_background_power_policy().is_ok());
         assert!(apply_game_mode_power(true).is_ok());
         assert!(apply_game_mode_power(false).is_ok());
         std::env::remove_var("FURPHY_TEST_MOCK_POWER");

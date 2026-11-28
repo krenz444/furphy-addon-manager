@@ -268,7 +268,15 @@ pub fn run() {
                 system::schedule::Scheduler::new(runner.clone(), initial_state)
                     .with_window_probe({
                         let handle = app.handle().clone();
-                        move || handle.get_webview_window("main").and_then(|w| w.is_visible().ok()).unwrap_or(false)
+                        move || {
+                            handle
+                                .get_webview_window("main")
+                                .map(|w| {
+                                    w.is_visible().unwrap_or(false)
+                                        && !w.is_minimized().unwrap_or(false)
+                                })
+                                .unwrap_or(false)
+                        }
                     })
                     .with_tray_updater({
                         let tray_handle = app.handle().clone();

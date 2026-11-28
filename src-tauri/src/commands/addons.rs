@@ -559,10 +559,6 @@ pub fn delete_untracked_addon(flavour: String, folders: Vec<String>) -> Result<(
         return Ok(());
     }
 
-    if is_wow_running() {
-        return Err("World of Warcraft is running. Please exit the game before deleting addons to prevent file locking issues.".into());
-    }
-
     // Sanitize all folder names (including Windows trailing dot / 8.3 bypass prevention)
     let mut clean_folders = Vec::new();
     for folder in &folders {
@@ -608,7 +604,7 @@ pub fn delete_untracked_addon(flavour: String, folders: Vec<String>) -> Result<(
     for clean in &clean_folders {
         let target = flv.addons_path.join(clean);
         if target.is_dir() {
-            std::fs::remove_dir_all(&target).map_err(|e| e.to_string())?;
+            crate::engine::swap::remove_dir_all_safe(&target).map_err(|e| e.to_string())?;
             for _ in 0..50 {
                 if !target.exists() {
                     break;
