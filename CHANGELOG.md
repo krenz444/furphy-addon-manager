@@ -1,5 +1,9 @@
 # Furphy Addon Manager - changelog
 
+## 2.2.4 - Wago page parsing fix
+
+- Fixed an error when browsing, installing, or checking Wago addons after Wago changed how it embeds page data.
+
 ## 2.2.3: lazy tray window (zero idle WebView2 RAM) and quieter background notifications
 
 - **Tray mode now uses near-zero background RAM.** Furphy no longer spawns or keeps a hidden WebView2 window alive while running in the system tray (`--tray` or after closing the window). Closing the window saves its bounds and fully destroys WebView2 (releasing all `msedgewebview2.exe` processes), while clicking the tray icon, choosing Open, or launching Furphy again lazily recreates the window with the active theme background color and validated monitor bounds.

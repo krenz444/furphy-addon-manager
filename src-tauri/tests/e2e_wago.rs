@@ -168,6 +168,13 @@ async fn spawn_mock_wago_server() -> (String, tokio::sync::oneshot::Sender<()>) 
                                 }
                             } else if path.contains("/addons/plater-nameplates/versions") {
                                 if req.contains("X-Inertia") || req.contains("x-inertia") {
+                                    let has_current_version = req.lines().any(|line| {
+                                        line.eq_ignore_ascii_case("x-inertia-version: mock-v1")
+                                    });
+                                    if !has_current_version {
+                                        let _ = socket.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                                        return;
+                                    }
                                     let body = serde_json::json!({
                                         "props": {
                                             "releases": {
@@ -193,7 +200,7 @@ async fn spawn_mock_wago_server() -> (String, tokio::sync::oneshot::Sender<()>) 
                                     );
                                     let _ = socket.write_all(resp.as_bytes()).await;
                                 } else {
-                                    let html = r#"<!DOCTYPE html><html><body><div id="app" data-page="{&quot;version&quot;:&quot;mock-v1&quot;}"></div></body></html>"#;
+                                    let html = r#"<!DOCTYPE html><html><body><div id="app"></div><script data-page="app" type="application/json">{"version":"mock-v1"}</script></body></html>"#;
                                     let resp = format!(
                                         "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                                         html.len(),

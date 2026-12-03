@@ -102,6 +102,10 @@ fn unescape_html(s: &str) -> String {
 }
 
 pub fn extract_data_page_json_from_html(html: &str) -> Option<Value> {
+    if let Some(page) = extract_script_data_page(html) {
+        return Some(page);
+    }
+
     let marker = "data-page";
     let mut search_start = 0;
     while let Some(pos) = html[search_start..].find(marker) {
@@ -136,6 +140,26 @@ pub fn extract_data_page_json_from_html(html: &str) -> Option<Value> {
         search_start = abs_pos + marker.len();
     }
     None
+}
+
+fn extract_script_data_page(html: &str) -> Option<Value> {
+    html.match_indices("<script").find_map(|(start, tag)| {
+        let (attributes, content) = html[start + tag.len()..].split_once('>')?;
+        let (before, value) = attributes.split_once("data-page")?;
+        if !attributes.starts_with(char::is_whitespace) || !before.ends_with(char::is_whitespace) {
+            return None;
+        }
+
+        let value = value.trim_start().strip_prefix('=')?.trim_start();
+        if !value.starts_with("\"app\"") && !value.starts_with("'app'") {
+            return None;
+        }
+
+        let (json, _) = content.split_once("</script>")?;
+        serde_json::from_str::<Value>(json)
+            .ok()
+            .filter(Value::is_object)
+    })
 }
 
 pub fn extract_inertia_version_from_html(html: &str) -> Option<String> {
@@ -1013,6 +1037,24 @@ mod tests {
         // Missing version
         let html4 = r#"<div id="app" data-page='{"component":"Versions"}'></div>"#;
         assert_eq!(extract_inertia_version_from_html(html4), None);
+    }
+
+    #[test]
+    fn extracts_page_json_from_inertia_script() {
+        let html = r#"
+            <script type="application/json">{"version":"unrelated"}</script>
+            <script type="application/json" data-page = 'app'>
+                {"version":"v4.0.0","props":{"name":"Raid &amp; Party","text":"<script example>"}}
+            </script>
+        "#;
+
+        let page = extract_data_page_json_from_html(html).unwrap();
+        assert_eq!(page["props"]["name"], "Raid &amp; Party");
+        assert_eq!(page["props"]["text"], "<script example>");
+        assert_eq!(
+            extract_inertia_version_from_html(html).as_deref(),
+            Some("v4.0.0")
+        );
     }
 
     fn echo_params(flavour: &str, q: Option<&str>, cat: Option<&str>, sort: Option<&str>) -> WagoQueryParams {
