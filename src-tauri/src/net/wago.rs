@@ -652,6 +652,108 @@ pub fn parse_wago_card_html(html: &str, game_version: Option<&str>) -> Option<Wa
     })
 }
 
+pub fn parse_wago_card_json(val: &Value, game_version: Option<&str>) -> Option<WagoSearchItem> {
+    let obj = val.as_object()?;
+    let slug = obj
+        .get("slug")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+
+    let name = obj
+        .get("display_name")
+        .or_else(|| obj.get("name"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| slug.clone());
+
+    let description = obj
+        .get("summary")
+        .or_else(|| obj.get("description"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let author = obj
+        .get("owner")
+        .or_else(|| obj.get("author"))
+        .and_then(|v| match v {
+            Value::String(s) => Some(s.trim()),
+            Value::Object(m) => m
+                .get("username")
+                .or_else(|| m.get("name"))
+                .and_then(|n| n.as_str())
+                .map(str::trim),
+            _ => None,
+        })
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "Unknown".to_string());
+
+    let downloads = obj.get("downloads").and_then(|v| match v {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => {
+            let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u64>().ok()
+        }
+        _ => None,
+    });
+
+    let updated_at = obj
+        .get("updated")
+        .or_else(|| obj.get("updated_at"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let avatar_url = obj
+        .get("thumbnail_image")
+        .or_else(|| obj.get("avatar_url"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.starts_with("http") && !s.contains("placeholder"))
+        .map(str::to_string);
+
+    let version = obj
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let wago_url = Some(format!("https://addons.wago.io/addons/{}", slug));
+    let game_version = game_version.map(|gv| gv.to_string());
+
+    Some(WagoSearchItem {
+        id: slug.clone(),
+        slug,
+        name,
+        description,
+        author,
+        version,
+        downloads,
+        updated_at,
+        avatar_url,
+        wago_url,
+        game_version,
+    })
+}
+
+pub fn parse_wago_card(card_val: &Value, game_version: Option<&str>) -> Option<WagoSearchItem> {
+    if let Some(card_html) = card_val.as_str() {
+        parse_wago_card_html(card_html, game_version)
+    } else if card_val.is_object() {
+        parse_wago_card_json(card_val, game_version)
+    } else {
+        None
+    }
+}
+
 /// Wago echoes the filters it actually applied in `props.search`, `props.game_version`,
 /// `props.category` and `props.sort`. When it rejects a request (for example an
 /// unsupported `sort`) it redirects to `/` and every echo comes back null while the
@@ -875,19 +977,28 @@ pub async fn search_wago_addons(
                     .unwrap_or(0);
                 let mut results = Vec::new();
                 let mut raw_cards_count = 0;
+                let mut parsed_count = 0;
 
                 if let Some(cards_array) = addons_obj.get("data").and_then(|d| d.as_array()) {
                     raw_cards_count = cards_array.len();
                     for card_val in cards_array {
-                        if let Some(card_html) = card_val.as_str() {
-                            if let Some(item) = parse_wago_card_html(card_html, Some(flavour)) {
-                                if is_classic_flavour(flavour) && is_retail_only_wago_addon(&item.slug) {
-                                    continue;
-                                }
-                                results.push(item);
+                        if let Some(item) = parse_wago_card(card_val, Some(flavour)) {
+                            parsed_count += 1;
+                            if is_classic_flavour(flavour) && is_retail_only_wago_addon(&item.slug) {
+                                continue;
                             }
+                            results.push(item);
                         }
                     }
+                }
+
+                if raw_cards_count > 0 && parsed_count == 0 {
+                    let msg = format!(
+                        "Wago returned {} addon entries in an unrecognized format",
+                        raw_cards_count
+                    );
+                    append_app_log("WARN", &format!("{} [{}]", msg, url));
+                    return Err(msg);
                 }
 
                 // "updated" is never sent upstream (see WagoQueryParams::upstream_sort), so the
@@ -1243,6 +1354,55 @@ mod tests {
             Some("https://cdn.wago.io/thumbnails/vaG3R9SlPb9XIVqDg6k2IfWGpKyBUPjnFKGf9A9V.png")
         );
         assert!(item.description.unwrap().contains("Famous Combat Analizys addon"));
+    }
+
+    #[test]
+    fn test_parse_wago_card_json_and_dispatcher() {
+        let card = serde_json::json!({
+            "slug": "details-damage-meter-standalone",
+            "display_name": "Details! Damage Meter",
+            "summary": "Combat analysis addon.",
+            "thumbnail_image": "https://cdn.wago.io/thumbnails/vaG3R9SlPb9XIVqDg6k2IfWGpKyBUPjnFKGf9A9V.png",
+            "updated": "Dec 10, 2026",
+            "downloads": 7828534,
+            "owner": "Terciob"
+        });
+
+        let item = parse_wago_card(&card, Some("retail")).expect("JSON card must parse");
+        assert_eq!(item.id, "details-damage-meter-standalone");
+        assert_eq!(item.slug, "details-damage-meter-standalone");
+        assert_eq!(item.name, "Details! Damage Meter");
+        assert_eq!(item.description.as_deref(), Some("Combat analysis addon."));
+        assert_eq!(item.author, "Terciob");
+        assert_eq!(item.downloads, Some(7828534));
+        assert_eq!(item.updated_at.as_deref(), Some("Dec 10, 2026"));
+        assert_eq!(
+            item.avatar_url.as_deref(),
+            Some("https://cdn.wago.io/thumbnails/vaG3R9SlPb9XIVqDg6k2IfWGpKyBUPjnFKGf9A9V.png")
+        );
+        assert_eq!(
+            item.wago_url.as_deref(),
+            Some("https://addons.wago.io/addons/details-damage-meter-standalone")
+        );
+        assert_eq!(item.game_version.as_deref(), Some("retail"));
+
+        let minimal = serde_json::json!({
+            "slug": "foreverforge",
+            "display_name": "ForeverForge",
+            "summary": "Tools for WoW Forever.",
+            "thumbnail_image": null,
+            "updated": "Nov 27, 2026",
+            "downloads": "303",
+            "owner": ""
+        });
+        let item2 = parse_wago_card(&minimal, Some("forever")).expect("Minimal JSON card must parse");
+        assert_eq!(item2.author, "Unknown");
+        assert_eq!(item2.avatar_url, None);
+        assert_eq!(item2.downloads, Some(303));
+        assert_eq!(item2.game_version.as_deref(), Some("forever"));
+
+        let missing_slug = serde_json::json!({ "display_name": "Broken" });
+        assert!(parse_wago_card(&missing_slug, None).is_none());
     }
 
     #[test]

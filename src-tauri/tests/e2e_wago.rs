@@ -77,11 +77,23 @@ fn build_tomtom_zip() -> Vec<u8> {
     buf.into_inner()
 }
 
-fn make_card_snippet(slug: &str, name: &str, author: &str, downloads: u64, desc: &str) -> String {
-    format!(
+fn make_card_snippet(slug: &str, name: &str, author: &str, downloads: u64, desc: &str) -> Value {
+    Value::String(format!(
         "<a href=\"https://addons.wago.io/addons/{}\" class=\"plain-link\"><div class=\"card\"><img src=\"https://cdn.wago.io/thumbnails/{}.png\" alt=\"\" /><div><h3>{}</h3><p class=\"text-md truncate\">{}</p><div><span><strong>Author:</strong> {}</span><span><strong>Downloads:</strong> {}</span><span><strong>Updated:</strong> Aug 18, 2026</span></div></div></div></a>",
         slug, slug, name, desc, author, downloads
-    )
+    ))
+}
+
+fn make_card_object(slug: &str, name: &str, author: &str, downloads: u64, desc: &str) -> Value {
+    json!({
+        "slug": slug,
+        "display_name": name,
+        "summary": desc,
+        "thumbnail_image": format!("https://cdn.wago.io/thumbnails/{}.png", slug),
+        "updated": "Dec 10, 2026",
+        "downloads": downloads,
+        "owner": author
+    })
 }
 
 async fn spawn_mock_wago_server() -> (String, tokio::sync::oneshot::Sender<()>) {
@@ -279,8 +291,8 @@ async fn spawn_mock_wago_server() -> (String, tokio::sync::oneshot::Sender<()>) 
                                 } else {
                                     (
                                         vec![
-                                            make_card_snippet("plater-nameplates", "Plater Nameplates", "Terciob", 4500000, "Nameplates addon"),
-                                            make_card_snippet("method-raid-tools", "Method Raid Tools", "Exorsus", 3200000, "Raid management"),
+                                            make_card_object("plater-nameplates", "Plater Nameplates", "Terciob", 4500000, "Nameplates addon"),
+                                            make_card_object("method-raid-tools", "Method Raid Tools", "Exorsus", 3200000, "Raid management"),
                                         ],
                                         2,
                                         1,

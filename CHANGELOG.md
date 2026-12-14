@@ -1,5 +1,9 @@
 # Furphy Addon Manager - changelog
 
+## 2.2.5 - Wago search card parsing fix
+
+- Fixed Wago addon browsing and search returning empty results after Wago switched `props.addons.data` from HTML card strings to structured JSON objects.
+
 ## 2.2.4 - Wago page parsing fix
 
 - Fixed an error when browsing, installing, or checking Wago addons after Wago changed how it embeds page data.
