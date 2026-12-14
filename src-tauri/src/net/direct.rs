@@ -91,7 +91,15 @@ pub fn create_direct_client() -> reqwest::Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(300))
-        .redirect(reqwest::redirect::Policy::limited(5));
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("Too many redirects");
+            }
+            match validate_zip_url(attempt.url().as_str()) {
+                Ok(_) => attempt.follow(),
+                Err(msg) => attempt.error(msg),
+            }
+        }));
 
     if !allow_loopback_urls() {
         builder = builder.https_only(true);
@@ -426,6 +434,25 @@ mod tests {
         let res_big = download_zip_url(&policy, &client, &url_big, &dest_big).await;
         assert!(res_big.is_err());
         assert!(!dest_big.exists(), "Partial file must be deleted when size cap exceeded");
+
+        // 4. Redirect to disallowed IP literal is blocked on hop
+        let listener_redir = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_redir = listener_redir.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener_redir.accept().await {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let resp = "HTTP/1.1 302 Found\r\nLocation: https://192.168.1.50/evil.zip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dest_redir = temp.path().join("redir.zip");
+        let url_redir = format!("http://127.0.0.1:{}/start.zip", port_redir);
+        let res_redir = download_zip_url(&policy, &client, &url_redir, &dest_redir).await;
+        assert!(res_redir.is_err(), "Redirect to non-loopback IP must fail");
+        assert!(!dest_redir.exists(), "Redirect failure must not create destination file");
 
         std::env::remove_var("FURPHY_TEST_ALLOW_LOOPBACK_URLS");
         std::env::remove_var("FURPHY_TEST_MAX_ZIP_BYTES");

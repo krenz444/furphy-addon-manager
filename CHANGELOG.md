@@ -1,5 +1,12 @@
 # Furphy Addon Manager - changelog
 
+## 2.2.7 - Search, provider, and dependency hardening
+
+- Hardened Wago Inertia version refresh, 409/429/503 retry handling, and UTF-8 safe avatar URL extraction in `wago.rs`, and added live upstream API test coverage across Wago, Tukui, GitHub, Instawow Catalogue, and CurseForge.
+- Added `gameVersionTypeId` flavour filtering to CurseForge dependency search fallback and preserved unexpected SQLite errors in `deps.rs`.
+- Enforced `validate_zip_url` checks on every redirect hop in `direct.rs`.
+- Cancelled pending debounced typing inside `startSearch()` to avoid duplicate Wago searches on client/filter changes, added deterministic name tie-breakers on `status` and `updated` addon sorts, and guarded group-menu focus restoration.
+
 ## 2.2.6 - WoW Forever Wago search isolation
 
 - WoW Forever Wago browsing and search now query `game_version=forever` directly instead of `game_version=classic`, preventing Classic-only addons from appearing in WoW Forever search results.

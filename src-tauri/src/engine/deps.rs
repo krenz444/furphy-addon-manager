@@ -1,7 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
-use rusqlite::{params, Connection, Result};
+use rusqlite::{params, Connection, OptionalExtension, Result};
 use crate::engine::add::{create_addon_record, AddonTarget};
 use crate::engine::sync::run_sync_for_flavour;
 use crate::net::policy::NetworkPolicy;
@@ -57,13 +57,14 @@ pub fn check_missing_dependencies(
     addon_id: &str,
 ) -> Result<Vec<String>> {
     // 1. Get required deps and ignored deps for this addon
-    let (required_deps_json, ignored_deps_json): (Option<String>, Option<String>) = conn
+    let row: Option<(Option<String>, Option<String>)> = conn
         .query_row(
             "SELECT required_deps, ignored_deps FROM addons WHERE id = ?1 AND flavour = ?2",
             params![addon_id, flavour],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .unwrap_or((None, None));
+        .optional()?;
+    let (required_deps_json, ignored_deps_json) = row.unwrap_or((None, None));
 
     let required: Vec<String> = required_deps_json
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -123,18 +124,25 @@ async fn resolve_dependency_target_direct(
 
         // 2. Fallback to CurseForge search via create_cf_client and query /api/v1/mods/search?gameId=1&searchFilter={dep_name}
         let base_cf_url = crate::net::curseforge::get_cf_base_url();
+        let mut cf_query_pairs: Vec<(&str, String)> = vec![
+            ("gameId", "1".to_string()),
+            ("pageSize", "20".to_string()),
+            ("index", "0".to_string()),
+            ("searchFilter", dep_trimmed.to_string()),
+        ];
+        if let Some(flv) = flavour {
+            let mapping = crate::engine::flavours::get_flavour_mapping(flv, None);
+            if let Some(tid) = mapping.type_id {
+                cf_query_pairs.push(("gameVersionTypeId", tid.to_string()));
+            }
+        }
         let cf_search_url = reqwest::Url::parse_with_params(
-            &format!("{}/api/v1/mods/search", base_cf_url),
-            &[
-                ("gameId", "1"),
-                ("pageSize", "20"),
-                ("index", "0"),
-                ("searchFilter", dep_trimmed),
-            ],
+            &format!("{}/api/v1/mods/search", base_cf_url.trim_end_matches('/')),
+            &cf_query_pairs,
         )
         .map(|u| u.to_string())
         .unwrap_or_else(|_| {
-            format!("{}/api/v1/mods/search?gameId=1&pageSize=20&index=0", base_cf_url)
+            format!("{}/api/v1/mods/search?gameId=1&pageSize=20&index=0", base_cf_url.trim_end_matches('/'))
         });
 
         if let Ok(resp) = crate::net::curseforge::execute_cf_request(policy, &cf_client, &cf_search_url).await {
@@ -830,5 +838,74 @@ mod tests {
 
         let alias = get_dependency_alias("ExwindCore");
         assert_eq!(alias, Some("excore"));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_dependency_cf_search_includes_flavour_type_id() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let _guard = crate::system::game::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let orig_cf = std::env::var("FURPHY_TEST_CF_BASEURL").ok();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{}", addr);
+        std::env::set_var("FURPHY_TEST_CF_BASEURL", &base_url);
+
+        struct ResetCf(Option<String>);
+        impl Drop for ResetCf {
+            fn drop(&mut self) {
+                if let Some(ref v) = self.0 {
+                    std::env::set_var("FURPHY_TEST_CF_BASEURL", v);
+                } else {
+                    std::env::remove_var("FURPHY_TEST_CF_BASEURL");
+                }
+            }
+        }
+        let _reset = ResetCf(orig_cf);
+
+        let recorded_path = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let rec_clone = recorded_path.clone();
+
+        let handle = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 { continue; }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+                    rec_clone.lock().unwrap().push(path);
+                    let body = serde_json::json!({
+                        "data": [{ "id": 777123, "slug": "custom-forever-lib", "name": "CustomForeverLib" }]
+                    }).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let cache_dir = temp.path().join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(cache_dir.join("cf_catalogue.json"), "{}").unwrap();
+
+        let policy = Arc::new(NetworkPolicy::new());
+        let res_forever = resolve_dependency_target_direct("CustomForeverLib", &policy, temp.path(), Some("forever")).await;
+        assert_eq!(res_forever, Some(AddonTarget::CurseForge(777123)));
+
+        let res_retail = resolve_dependency_target_direct("CustomForeverLib", &policy, temp.path(), Some("retail")).await;
+        assert_eq!(res_retail, Some(AddonTarget::CurseForge(777123)));
+
+        handle.abort();
+        let reqs = recorded_path.lock().unwrap();
+        assert!(reqs.iter().any(|p| p.contains("gameVersionTypeId=88568")), "Forever must send typeId 88568: {:?}", *reqs);
+        assert!(reqs.iter().any(|p| p.contains("gameVersionTypeId=517")), "Retail must send typeId 517: {:?}", *reqs);
     }
 }

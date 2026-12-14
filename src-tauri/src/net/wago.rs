@@ -281,10 +281,11 @@ pub async fn refresh_inertia_version(
     slug: &str,
 ) -> Result<String, String> {
     let base_url = get_wago_base_url();
+    let trimmed_base = base_url.trim_end_matches('/');
     let url = if slug.trim().is_empty() {
-        format!("{}/?game_version=retail", base_url)
+        format!("{}/?game_version=retail", trimmed_base)
     } else {
-        format!("{}/addons/{}/versions?page=1", base_url, slug.trim())
+        format!("{}/addons/{}/versions?page=1", trimmed_base, slug.trim())
     };
     let host = reqwest::Url::parse(&url)
         .map_err(|e| e.to_string())?
@@ -292,25 +293,49 @@ pub async fn refresh_inertia_version(
         .unwrap_or("")
         .to_string();
 
-    let _permit = policy.acquire_permit(&host).await?;
+    for attempt in 0..2 {
+        let _permit = policy.acquire_permit(&host).await?;
 
-    let resp = client
-        .get(&url)
-        .header(USER_AGENT, WAGO_USER_AGENT)
-        .header(ACCEPT, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+        let resp = match client
+            .get(&url)
+            .header(USER_AGENT, WAGO_USER_AGENT)
+            .header(ACCEPT, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                policy.breaker.register_connectivity_failure(&host);
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                }
+                return Err(format!("Wago connection error: {}", e));
+            }
+        };
 
-    policy.breaker.register_http_response(&host);
-    let html = resp.text().await.map_err(|e| e.to_string())?;
+        let status = resp.status();
+        policy.breaker.register_http_response(&host);
 
-    if let Some(ver) = extract_inertia_version_from_html(&html) {
-        session.set_cached_version(ver.clone());
-        Ok(ver)
-    } else {
-        Err(format!("Could not extract Inertia version for Wago addon {}", slug))
+        if (status.as_u16() == 429 || status.as_u16() == 503) && attempt == 0 {
+            append_app_log("WARN", &format!("Wago HTTP {} refreshing Inertia version - retrying", status.as_u16()));
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            continue;
+        }
+
+        if !status.is_success() {
+            return Err(format!("Wago returned HTTP {} while refreshing version", status));
+        }
+
+        let html = resp.text().await.map_err(|e| e.to_string())?;
+        if let Some(ver) = extract_inertia_version_from_html(&html) {
+            session.set_cached_version(ver.clone());
+            return Ok(ver);
+        }
+        return Err(format!("Could not extract Inertia version for Wago addon {}", slug));
     }
+
+    Err(format!("Could not extract Inertia version for Wago addon {}", slug))
 }
 
 pub async fn get_wago_releases_page(
@@ -320,8 +345,12 @@ pub async fn get_wago_releases_page(
     slug: &str,
     page: u32,
 ) -> Result<(Vec<WagoRelease>, bool), String> {
+    let clean_slug = slug.trim();
+    if clean_slug.is_empty() {
+        return Err("Wago addon slug cannot be empty".to_string());
+    }
     let base_url = get_wago_base_url();
-    let url = format!("{}/addons/{}/versions?page={}", base_url, slug, page);
+    let url = format!("{}/addons/{}/versions?page={}", base_url.trim_end_matches('/'), clean_slug, page);
     let host = reqwest::Url::parse(&url)
         .map_err(|e| e.to_string())?
         .host_str()
@@ -329,11 +358,12 @@ pub async fn get_wago_releases_page(
         .to_string();
 
     let mut attempt = 0;
-    while attempt < 2 {
+    let mut transient_retries = 0;
+    while attempt < 3 {
         attempt += 1;
         let mut version = session.get_cached_version();
         if version.is_none() {
-            version = Some(refresh_inertia_version(policy, client, session, slug).await?);
+            version = Some(refresh_inertia_version(policy, client, session, clean_slug).await?);
         }
 
         let ver_str = version.unwrap();
@@ -357,15 +387,19 @@ pub async fn get_wago_releases_page(
 
                 if status.as_u16() == 409 {
                     // Inertia version mismatch, refresh and retry
-                    append_app_log("INFO", &format!("Wago Inertia version mismatch (409) for {}, refreshing", slug));
+                    append_app_log("INFO", &format!("Wago Inertia version mismatch (409) for {}, refreshing", clean_slug));
                     session.clear_cached_version();
                     continue;
                 }
 
                 if status.as_u16() == 429 || status.as_u16() == 503 {
-                    append_app_log("WARN", &format!("Wago HTTP {} - retrying after 5 seconds", status.as_u16()));
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    continue;
+                    if transient_retries < 1 {
+                        transient_retries += 1;
+                        append_app_log("WARN", &format!("Wago HTTP {} - retrying after 5 seconds", status.as_u16()));
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        continue;
+                    }
+                    return Err(format!("Wago returned HTTP {}", status));
                 }
 
                 if !status.is_success() {
@@ -382,7 +416,7 @@ pub async fn get_wago_releases_page(
                             }
                             parsed
                         } else {
-                            return Err(format!("Invalid JSON or data-page from Wago for {}", slug));
+                            return Err(format!("Invalid JSON or data-page from Wago for {}", clean_slug));
                         }
                     }
                 };
@@ -390,12 +424,12 @@ pub async fn get_wago_releases_page(
                 let releases_obj = val
                     .get("props")
                     .and_then(|p| p.get("releases"))
-                    .ok_or_else(|| format!("Missing releases in Wago response for {}", slug))?;
+                    .ok_or_else(|| format!("Missing releases in Wago response for {}", clean_slug))?;
 
                 let data = releases_obj
                     .get("data")
                     .and_then(|d| d.as_array())
-                    .ok_or_else(|| format!("Missing releases.data array for {}", slug))?;
+                    .ok_or_else(|| format!("Missing releases.data array for {}", clean_slug))?;
 
                 let has_next = releases_obj.get("next_page_url").and_then(|u| u.as_str()).is_some();
                 let releases: Vec<WagoRelease> = serde_json::from_value(Value::Array(data.clone()))
@@ -405,7 +439,8 @@ pub async fn get_wago_releases_page(
             }
             Err(e) => {
                 policy.breaker.register_connectivity_failure(&host);
-                if attempt < 2 {
+                if transient_retries < 1 {
+                    transient_retries += 1;
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     continue;
                 }
@@ -414,7 +449,7 @@ pub async fn get_wago_releases_page(
         }
     }
 
-    Err(format!("Wago request failed for {} after retries", slug))
+    Err(format!("Wago request failed for {} after retries", clean_slug))
 }
 
 pub async fn download_wago_release(
@@ -597,7 +632,8 @@ pub fn extract_avatar_url_from_card(html: &str) -> Option<String> {
         if url_str.contains("cdn.wago.io/thumbnails/") || (url_str.starts_with("http") && !url_str.contains("placeholder")) {
             return Some(url_str.to_string());
         }
-        search_from = next_pos.max(abs_pos + 1);
+        let step = html[abs_pos..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        search_from = next_pos.max(abs_pos + step);
     }
     None
 }
@@ -897,7 +933,8 @@ pub async fn search_wago_addons(
     let host = parsed_url.host_str().unwrap_or("").to_string();
 
     let mut attempt = 0;
-    while attempt < 2 {
+    let mut transient_retries = 0;
+    while attempt < 3 {
         attempt += 1;
         let _permit = policy.acquire_permit(&host).await?;
         let cached_ver = session.get_cached_version();
@@ -933,9 +970,13 @@ pub async fn search_wago_addons(
                 }
 
                 if status.as_u16() == 429 || status.as_u16() == 503 {
-                    append_app_log("WARN", &format!("Wago HTTP {} during search - retrying", status.as_u16()));
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    continue;
+                    if transient_retries < 1 {
+                        transient_retries += 1;
+                        append_app_log("WARN", &format!("Wago HTTP {} during search - retrying", status.as_u16()));
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        continue;
+                    }
+                    return Err(format!("Wago search returned HTTP {}", status));
                 }
 
                 if !status.is_success() {
@@ -944,7 +985,12 @@ pub async fn search_wago_addons(
 
                 let text = r.text().await.map_err(|e| e.to_string())?;
                 let val: Value = match serde_json::from_str::<Value>(&text) {
-                    Ok(v) => v,
+                    Ok(v) => {
+                        if let Some(ver) = v.get("version").and_then(|x| x.as_str()) {
+                            session.set_cached_version(ver.to_string());
+                        }
+                        v
+                    }
                     Err(_) => {
                         if let Some(parsed) = extract_data_page_json_from_html(&text) {
                             if let Some(ver) = parsed.get("version").and_then(|v| v.as_str()) {
@@ -1021,7 +1067,8 @@ pub async fn search_wago_addons(
             }
             Err(e) => {
                 policy.breaker.register_connectivity_failure(&host);
-                if attempt < 2 {
+                if transient_retries < 1 {
+                    transient_retries += 1;
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     continue;
                 }
@@ -1039,8 +1086,12 @@ pub async fn fetch_wago_addon_details(
     session: &WagoSession,
     slug: &str,
 ) -> Result<Value, String> {
+    let clean_slug = slug.trim();
+    if clean_slug.is_empty() {
+        return Err("Wago addon slug cannot be empty".to_string());
+    }
     let base_url = get_wago_base_url();
-    let url = format!("{}/addons/{}", base_url.trim_end_matches('/'), slug.trim());
+    let url = format!("{}/addons/{}", base_url.trim_end_matches('/'), clean_slug);
     let host = reqwest::Url::parse(&url)
         .map_err(|e| e.to_string())?
         .host_str()
@@ -1048,7 +1099,8 @@ pub async fn fetch_wago_addon_details(
         .to_string();
 
     let mut attempt = 0;
-    while attempt < 2 {
+    let mut transient_retries = 0;
+    while attempt < 3 {
         attempt += 1;
         let _permit = policy.acquire_permit(&host).await?;
         let cached_ver = session.get_cached_version();
@@ -1082,11 +1134,15 @@ pub async fn fetch_wago_addon_details(
                     continue;
                 }
                 if status.as_u16() == 429 || status.as_u16() == 503 {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    continue;
+                    if transient_retries < 1 {
+                        transient_retries += 1;
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        continue;
+                    }
+                    return Ok(serde_json::json!({ "id": clean_slug, "name": clean_slug }));
                 }
                 if !status.is_success() {
-                    return Ok(serde_json::json!({ "id": slug, "name": slug }));
+                    return Ok(serde_json::json!({ "id": clean_slug, "name": clean_slug }));
                 }
 
                 let text = r.text().await.map_err(|e| e.to_string())?;
@@ -1111,11 +1167,12 @@ pub async fn fetch_wago_addon_details(
                         "metadata": props.get("metadata")
                     }));
                 }
-                return Ok(serde_json::json!({ "id": slug, "name": slug }));
+                return Ok(serde_json::json!({ "id": clean_slug, "name": clean_slug }));
             }
             Err(e) => {
                 policy.breaker.register_connectivity_failure(&host);
-                if attempt < 2 {
+                if transient_retries < 1 {
+                    transient_retries += 1;
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     continue;
                 }
@@ -1124,7 +1181,7 @@ pub async fn fetch_wago_addon_details(
         }
     }
 
-    Ok(serde_json::json!({ "id": slug, "name": slug }))
+    Ok(serde_json::json!({ "id": clean_slug, "name": clean_slug }))
 }
 
 #[cfg(test)]
@@ -1407,6 +1464,18 @@ mod tests {
 
         let missing_slug = serde_json::json!({ "display_name": "Broken" });
         assert!(parse_wago_card(&missing_slug, None).is_none());
+    }
+
+    #[test]
+    fn test_extract_avatar_url_utf8_boundary_safe() {
+        let html = r#"<img src=éxample /><img src="https://cdn.wago.io/thumbnails/ok.png" />"#;
+        assert_eq!(
+            extract_avatar_url_from_card(html).as_deref(),
+            Some("https://cdn.wago.io/thumbnails/ok.png")
+        );
+
+        let unquoted_utf8_only = "<img src=日本語>";
+        assert_eq!(extract_avatar_url_from_card(unquoted_utf8_only), None);
     }
 
     #[test]

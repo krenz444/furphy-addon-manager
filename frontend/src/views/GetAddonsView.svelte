@@ -244,6 +244,7 @@
   );
 
   function startSearch() {
+    debouncedSearch.cancel();
     activeSearchKey = currentSearchKey();
     wagoPage = 1;
     wagoResults = [];

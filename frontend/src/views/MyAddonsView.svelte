@@ -174,11 +174,19 @@
           if (item.ignore_updates) return 6;
           return 7;
         };
-        return priority(a) - priority(b);
+        const pCmp = priority(a) - priority(b);
+        if (pCmp !== 0) return pCmp;
+        const nameA = a.name ?? a.id;
+        const nameB = b.name ?? b.id;
+        return nameA.localeCompare(nameB, undefined, { sensitivity: 'base' });
       } else if (sortBy === 'updated') {
         const dateA = a.installed_at ?? '';
         const dateB = b.installed_at ?? '';
-        return dateB.localeCompare(dateA);
+        const dCmp = dateB.localeCompare(dateA);
+        if (dCmp !== 0) return dCmp;
+        const nameA = a.name ?? a.id;
+        const nameB = b.name ?? b.id;
+        return nameA.localeCompare(nameB, undefined, { sensitivity: 'base' });
       } else if (sortBy === 'released') {
         const cmp = compareReleased(a.released_at, b.released_at);
         if (cmp !== 0) return cmp;
@@ -246,7 +254,7 @@
 
   function closeGroupMenu(restoreFocus = true) {
     openGroupMenuId = null;
-    if (restoreFocus && groupMenuTriggerEl) {
+    if (restoreFocus && groupMenuTriggerEl && document.contains(groupMenuTriggerEl)) {
       groupMenuTriggerEl.focus();
     }
     groupMenuTriggerEl = null;
