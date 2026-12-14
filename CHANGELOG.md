@@ -1,5 +1,9 @@
 # Furphy Addon Manager - changelog
 
+## 2.2.6 - WoW Forever Wago search isolation
+
+- WoW Forever Wago browsing and search now query `game_version=forever` directly instead of `game_version=classic`, preventing Classic-only addons from appearing in WoW Forever search results.
+
 ## 2.2.5 - Wago search card parsing fix
 
 - Fixed Wago addon browsing and search returning empty results after Wago switched `props.addons.data` from HTML card strings to structured JSON objects.

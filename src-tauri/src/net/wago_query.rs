@@ -21,7 +21,8 @@ impl WagoQueryParams {
     ) -> Self {
         let normalized_flavour = flavour.unwrap_or("retail").trim().to_lowercase();
         let game_version = match normalized_flavour.as_str() {
-            "classic_era" | "forever" | "classic" | "classic_era_ptr" | "classic_beta" | "classic_ptr" | "anniversary" => "classic".to_string(),
+            "classic_era" | "classic" | "classic_era_ptr" | "classic_beta" | "classic_ptr" | "anniversary" => "classic".to_string(),
+            "forever" => "forever".to_string(),
             "cata" => "cata".to_string(),
             "wotlk" | "wrath" => "wotlk".to_string(),
             "tbc" | "bc" => "bc".to_string(),
@@ -96,7 +97,7 @@ mod tests {
     #[test]
     fn test_wago_query_params_mapping() {
         let p_forever = WagoQueryParams::new(Some("forever"), Some(2), Some(" Details "), Some("18"), Some("downloads"));
-        assert_eq!(p_forever.game_version, "classic");
+        assert_eq!(p_forever.game_version, "forever");
         assert_eq!(p_forever.page, 2);
         assert_eq!(p_forever.search.as_deref(), Some("Details"));
         assert_eq!(p_forever.category.as_deref(), Some("18"));
@@ -179,7 +180,7 @@ mod tests {
         assert!(retail.contains("game_version=retail") && retail.contains("page=2"), "{retail}");
         assert!(retail.contains("search=Boss+Mods") && retail.contains("category=14"), "{retail}");
         let forever = url_for(&WagoQueryParams::new(Some("forever"), None, None, None, None));
-        assert!(forever.contains("game_version=classic"), "{forever}");
+        assert!(forever.contains("game_version=forever"), "{forever}");
     }
 
     #[test]

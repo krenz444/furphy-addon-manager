@@ -1174,7 +1174,7 @@ mod tests {
 
     #[test]
     fn test_filter_echo_accepts_applied_filters() {
-        let props = serde_json::json!({ "game_version": "classic", "search": "details", "category": 16, "sort": "name" });
+        let props = serde_json::json!({ "game_version": "forever", "search": "details", "category": 16, "sort": "name" });
         let p = echo_params("forever", Some("details"), Some("16"), Some("name"));
         assert!(verify_wago_filter_echo(&props, &p).is_ok());
 
@@ -1213,6 +1213,10 @@ mod tests {
         assert!(verify_wago_filter_echo(&props, &echo_params("retail", Some("details"), None, None)).is_ok());
         let err = verify_wago_filter_echo(&props, &echo_params("forever", Some("details"), None, None)).unwrap_err();
         assert!(err.contains("game_version"), "{err}");
+
+        let classic_props = serde_json::json!({ "game_version": "classic", "search": "details" });
+        let err_classic = verify_wago_filter_echo(&classic_props, &echo_params("forever", Some("details"), None, None)).unwrap_err();
+        assert!(err_classic.contains("game_version"), "{err_classic}");
     }
 
     fn item(slug: &str, updated: Option<&str>) -> WagoSearchItem {

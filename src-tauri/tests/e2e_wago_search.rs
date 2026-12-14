@@ -40,6 +40,7 @@ struct CatalogEntry {
     updated_at: String,
     retail: bool,
     classic: bool,
+    forever: bool,
 }
 
 fn build_catalogue() -> Vec<CatalogEntry> {
@@ -52,37 +53,42 @@ fn build_catalogue() -> Vec<CatalogEntry> {
         let date = base_date + chrono::Duration::days(permuted_idx as i64 * 7);
         let updated_at = date.format("%b %d, %Y").to_string();
 
-        let (slug, name, retail, classic) = match i {
+        let (slug, name, retail, classic, forever) = match i {
             3 => (
                 "alpha-dragonflight-tools".to_string(),
                 "Alpha Dragonflight Tools".to_string(),
                 true,
                 false, // Retail only
+                false,
             ),
             12 => (
                 "alpha-unit-frames".to_string(),
                 "Alpha Unit Frames".to_string(),
                 true,
-                true, // Overlap (both retail and classic)
+                true,
+                true, // Shared across retail, classic, forever
             ),
             35 => (
                 "alpha-raid-tools".to_string(),
                 "Alpha Raid Tools".to_string(),
                 false,
-                true, // Classic only
+                true, // Classic only (must NOT appear in forever search)
+                false,
             ),
             38 => (
                 "alpha-threat-meter".to_string(),
                 "Alpha Threat Meter".to_string(),
                 false,
-                true, // Classic only
+                false,
+                true, // Forever only
             ),
             _ => {
                 let name = format!("Addon {:02}", i);
                 let slug = format!("addon-{:02}", i);
                 let retail = i < 32;
                 let classic = i >= 10;
-                (slug, name, retail, classic)
+                let forever = i >= 10;
+                (slug, name, retail, classic, forever)
             }
         };
 
@@ -95,6 +101,7 @@ fn build_catalogue() -> Vec<CatalogEntry> {
             updated_at,
             retail,
             classic,
+            forever,
         });
     }
 
@@ -227,7 +234,7 @@ async fn handle_connection(
         }
     } else {
         if let Some(gv) = query_map.get("game_version") {
-            let valid_gv = matches!(gv.as_str(), "retail" | "classic" | "bc" | "wotlk" | "cata" | "mop");
+            let valid_gv = matches!(gv.as_str(), "retail" | "classic" | "forever" | "bc" | "wotlk" | "cata" | "mop");
             if !valid_gv {
                 should_redirect = true;
             }
@@ -285,6 +292,7 @@ async fn handle_connection(
             .iter()
             .filter(|i| match game_version.as_str() {
                 "classic" => i.classic,
+                "forever" => i.forever,
                 _ => i.retail,
             })
             .cloned()
@@ -411,21 +419,25 @@ async fn test_default_popular_sort_keeps_search_and_flavour() {
         );
     }
 
-    let classic_slugs: HashSet<String> = build_catalogue()
+    let forever_slugs: HashSet<String> = build_catalogue()
         .into_iter()
-        .filter(|c| c.classic)
+        .filter(|c| c.forever)
         .map(|c| c.slug)
         .collect();
 
     for item in &items {
         assert!(
-            classic_slugs.contains(&item.slug),
-            "Item '{}' is not in classic set",
+            forever_slugs.contains(&item.slug),
+            "Item '{}' is not in forever set",
             item.slug
         );
         assert_ne!(
             item.slug, "alpha-dragonflight-tools",
             "Retail-only addon must not appear in forever results"
+        );
+        assert_ne!(
+            item.slug, "alpha-raid-tools",
+            "Classic-only addon must not appear in forever results"
         );
     }
 
@@ -438,8 +450,8 @@ async fn test_default_popular_sort_keeps_search_and_flavour() {
             req
         );
         assert!(
-            req.contains("game_version=classic"),
-            "Recorded request must have game_version=classic, got: {}",
+            req.contains("game_version=forever"),
+            "Recorded request must have game_version=forever, got: {}",
             req
         );
         assert!(
@@ -688,7 +700,7 @@ async fn test_retail_and_forever_return_different_results() {
     .expect("forever search should succeed");
 
     assert_eq!(retail_total, 32);
-    assert_eq!(forever_total, 32);
+    assert_eq!(forever_total, 31);
 
     let retail_slugs: Vec<_> = retail_items.iter().map(|i| i.slug.clone()).collect();
     let forever_slugs: Vec<_> = forever_items.iter().map(|i| i.slug.clone()).collect();
@@ -707,6 +719,18 @@ async fn test_retail_and_forever_return_different_results() {
         "Forever results must not contain retail-only addon-00"
     );
 
+    let (forever_p2, _, _) = search_wago_addons(
+        &policy,
+        &client,
+        &session,
+        "forever",
+        None,
+        None,
+        None,
+        2,
+    )
+    .await
+    .expect("forever page 2 should succeed");
     let (forever_p3, _, _) = search_wago_addons(
         &policy,
         &client,
@@ -721,12 +745,21 @@ async fn test_retail_and_forever_return_different_results() {
     .expect("forever page 3 should succeed");
     let all_forever_slugs: Vec<_> = forever_items
         .iter()
+        .chain(forever_p2.iter())
         .chain(forever_p3.iter())
         .map(|i| i.slug.as_str())
         .collect();
     assert!(
+        !all_forever_slugs.contains(&"alpha-raid-tools"),
+        "Forever catalogue must exclude classic-only alpha-raid-tools"
+    );
+    assert!(
+        all_forever_slugs.contains(&"alpha-threat-meter"),
+        "Forever catalogue must include forever-only alpha-threat-meter"
+    );
+    assert!(
         all_forever_slugs.contains(&"addon-41"),
-        "Forever catalogue must include classic-only addon-41"
+        "Forever page 3 must include addon-41"
     );
 }
 
@@ -870,8 +903,8 @@ async fn test_name_sort_combined_with_search_keeps_both_filters() {
     assert!(
         reqs.iter().any(|r| r.contains("sort=name")
             && r.contains("search=alpha")
-            && r.contains("game_version=classic")),
-        "sort=name, search and game_version must travel together, got: {:?}",
+            && r.contains("game_version=forever")),
+        "sort=name, search and game_version=forever must travel together, got: {:?}",
         *reqs
     );
 }
@@ -1005,8 +1038,26 @@ async fn live_canary_wago_real_upstream() {
     .expect("Live Wago search for details on forever must succeed");
 
     assert!(
-        forever_items.iter().any(|i| i.slug.contains("details")),
-        "Live forever results must include a Details slug"
+        forever_items.iter().any(|i| i.slug == "forever-details-meter-threat-damage-healing-and-more"),
+        "Live forever results must include WoW Forever-specific Details addon, got: {:?}",
+        forever_items.iter().map(|i| &i.slug).collect::<Vec<_>>()
+    );
+
+    let (forever_gearscore, _, _) = search_wago_addons(
+        &policy,
+        &client,
+        &session,
+        "forever",
+        Some("gearscore"),
+        None,
+        Some("popular"),
+        1,
+    )
+    .await
+    .expect("Live Wago search for gearscore on forever must succeed");
+    assert!(
+        !forever_gearscore.iter().any(|i| i.slug == "tacotip"),
+        "Live forever search must not return Classic-only tacotip"
     );
 
     let (retail_details, _, _) = search_wago_addons(
